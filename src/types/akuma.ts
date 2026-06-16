@@ -52,10 +52,62 @@ export interface AkumaClarification {
   expiresAt: string;
 }
 
+/** How provenance facts were derived. `full` = parser-backed extraction of the
+ * executed SQL (postgres/mysql); `limited` = generation-metadata fallback —
+ * never present `limited` as equivalent to `full`. Extensible enum. */
+export type AkumaProvenanceFidelity = "full" | "limited" | (string & {});
+
+export interface AkumaProvenanceJoin {
+  type: string;
+  left?: string;
+  right?: string;
+  condition?: string;
+}
+
+export interface AkumaProvenanceFilter {
+  clause: "where" | "having" | (string & {});
+  expression: string;
+}
+
+export interface AkumaProvenanceProjection {
+  expression: string;
+  alias?: string;
+}
+
+export interface AkumaProvenanceAggregations {
+  groupBy: string[];
+  functions: string[];
+}
+
+/** Enumerated server-side provenance warning; categories are additive. */
+export interface AkumaProvenanceWarning {
+  category:
+    | "parser_extraction_failed"
+    | "dialect_provenance_limited"
+    | "statement_shape_unsupported"
+    | (string & {});
+  detail?: string;
+}
+
+/** Structured, server-derived facts about how a completed result was produced.
+ * Present only on `completed` envelopes that carry executed SQL. Arrays are
+ * always present (possibly empty). */
+export interface AkumaProvenance {
+  provenanceFidelity: AkumaProvenanceFidelity;
+  dialect: string;
+  tables: string[];
+  joins: AkumaProvenanceJoin[];
+  filters: AkumaProvenanceFilter[];
+  projections: AkumaProvenanceProjection[];
+  aggregations: AkumaProvenanceAggregations;
+  warnings: AkumaProvenanceWarning[];
+}
+
 export interface AkumaInteractiveQueryResponse {
   status: AkumaInteractiveQueryStatus;
   result?: AkumaQueryResponse;
   clarification?: AkumaClarification;
+  provenance?: AkumaProvenance;
   rawResponse?: Record<string, unknown>;
 }
 

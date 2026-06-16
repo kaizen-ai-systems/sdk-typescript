@@ -6,6 +6,11 @@ import {
   AkumaExplainResponse,
   AkumaInteractiveConsumeRequest,
   AkumaInteractiveQueryResponse,
+  AkumaProvenance,
+  AkumaProvenanceFilter,
+  AkumaProvenanceJoin,
+  AkumaProvenanceProjection,
+  AkumaProvenanceWarning,
   AkumaQueryRequest,
   AkumaQueryResponse,
   AkumaSchemaRequest,
@@ -44,6 +49,7 @@ function parseAkumaInteractiveResponse(response: unknown): AkumaInteractiveQuery
     ...payload,
     result: payload.result ?? undefined,
     clarification: payload.clarification ?? undefined,
+    provenance: payload.provenance ?? undefined,
     rawResponse: payloadData,
   };
   if (typeof payload.status !== "string" || payload.status.trim().length === 0) {
@@ -108,6 +114,82 @@ function parseAkumaInteractiveResponse(response: unknown): AkumaInteractiveQuery
       undefined,
       payloadData,
     );
+  }
+  // PR 1c: provenance is defined only for completed results. It is strictly
+  // shape-checked only there, so a future status can reshape the field without
+  // breaking older SDKs (same forward-compat scoping as the Go and Python
+  // SDKs); on other statuses the typed field is dropped and the raw envelope
+  // preserves it for inspection.
+  const hasProvenance = Object.prototype.hasOwnProperty.call(payloadData, "provenance");
+  if (payload.status === "completed") {
+    if (hasProvenance && payloadData.provenance !== null) {
+      if (!isObject(payloadData.provenance)) {
+        throw new KaizenError(
+          "interactive query response provenance must be an object",
+          undefined,
+          "INVALID_RESPONSE",
+          undefined,
+          payloadData,
+        );
+      }
+      // provenanceFidelity is the load-bearing field — without it a client
+      // cannot tell full from limited provenance.
+      const rawProvenance = payloadData.provenance as Record<string, unknown>;
+      const fidelity = rawProvenance.provenanceFidelity;
+      if (typeof fidelity !== "string" || fidelity.trim().length === 0) {
+        throw new KaizenError(
+          "interactive query response provenance missing provenanceFidelity",
+          undefined,
+          "INVALID_RESPONSE",
+          undefined,
+          payloadData,
+        );
+      }
+      // Contract: absent arrays normalize to empty; PRESENT contents must be
+      // well-typed and fail closed otherwise — parity with the Go SDK's typed
+      // unmarshal, which rejects off-type fields (Claude rounds 1 M1 + 3 F2).
+      const provenanceMalformed = (detail: string): KaizenError =>
+        new KaizenError(
+          `interactive query response provenance malformed: ${detail}`,
+          undefined,
+          "INVALID_RESPONSE",
+          undefined,
+          payloadData,
+        );
+      const stringArray = (field: string, value: unknown): string[] => {
+        if (value === undefined || value === null) return [];
+        if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+          throw provenanceMalformed(`${field} must be an array of strings`);
+        }
+        return value as string[];
+      };
+      const objectArray = <T>(field: string, value: unknown): T[] => {
+        if (value === undefined || value === null) return [];
+        if (!Array.isArray(value) || value.some((item) => !isObject(item))) {
+          throw provenanceMalformed(`${field} must be an array of objects`);
+        }
+        return value as T[];
+      };
+      const rawAggregations = rawProvenance.aggregations;
+      if (rawAggregations !== undefined && rawAggregations !== null && !isObject(rawAggregations)) {
+        throw provenanceMalformed("aggregations must be an object");
+      }
+      const aggregations = (rawAggregations ?? {}) as Record<string, unknown>;
+      normalized.provenance = {
+        ...(rawProvenance as unknown as AkumaProvenance),
+        tables: stringArray("tables", rawProvenance.tables),
+        joins: objectArray<AkumaProvenanceJoin>("joins", rawProvenance.joins),
+        filters: objectArray<AkumaProvenanceFilter>("filters", rawProvenance.filters),
+        projections: objectArray<AkumaProvenanceProjection>("projections", rawProvenance.projections),
+        warnings: objectArray<AkumaProvenanceWarning>("warnings", rawProvenance.warnings),
+        aggregations: {
+          groupBy: stringArray("aggregations.groupBy", aggregations.groupBy),
+          functions: stringArray("aggregations.functions", aggregations.functions),
+        },
+      };
+    }
+  } else if (hasProvenance) {
+    normalized.provenance = undefined;
   }
   if (payload.status === "needs_clarification") {
     if (!hasClarification || !isObject(payload.clarification)) {

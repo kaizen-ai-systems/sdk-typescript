@@ -57,6 +57,112 @@ describe("AkumaClient", () => {
     });
   });
 
+  it("parses provenance on completed interactive responses (PR 1c)", async () => {
+    const provenance = {
+      provenanceFidelity: "full",
+      dialect: "postgres",
+      tables: ["users"],
+      joins: [],
+      filters: [{ clause: "where", expression: "u.active" }],
+      projections: [{ expression: "u.name" }],
+      aggregations: { groupBy: [], functions: [] },
+      warnings: [],
+    };
+    const http = {
+      post: vi.fn().mockResolvedValue({
+        status: "completed",
+        result: { sql: "SELECT u.name FROM users u" },
+        provenance,
+      }),
+    } as unknown as HttpClient;
+
+    const client = new AkumaClient(http);
+    const response = await client.queryInteractive({ dialect: "postgres", prompt: "active users" });
+
+    expect(response.provenance?.provenanceFidelity).toBe("full");
+    expect(response.provenance?.tables).toEqual(["users"]);
+    expect(response.provenance?.filters[0]?.clause).toBe("where");
+  });
+
+  it("rejects non-object provenance on completed responses", async () => {
+    const http = {
+      post: vi.fn().mockResolvedValue({
+        status: "completed",
+        result: { sql: "select 1" },
+        provenance: "not-an-object",
+      }),
+    } as unknown as HttpClient;
+
+    const client = new AkumaClient(http);
+    await expect(client.queryInteractive({ dialect: "postgres", prompt: "x" })).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+    });
+  });
+
+  it("normalizes omitted provenance arrays to empty (contract: always present)", async () => {
+    const http = {
+      post: vi.fn().mockResolvedValue({
+        status: "completed",
+        result: { sql: "select 1" },
+        provenance: { provenanceFidelity: "limited", dialect: "snowflake" },
+      }),
+    } as unknown as HttpClient;
+
+    const client = new AkumaClient(http);
+    const response = await client.queryInteractive({ dialect: "snowflake", prompt: "x" });
+
+    expect(response.provenance?.tables).toEqual([]);
+    expect(response.provenance?.joins).toEqual([]);
+    expect(response.provenance?.filters).toEqual([]);
+    expect(response.provenance?.projections).toEqual([]);
+    expect(response.provenance?.warnings).toEqual([]);
+    expect(response.provenance?.aggregations).toEqual({ groupBy: [], functions: [] });
+  });
+
+  it("rejects off-type provenance contents on completed envelopes (cross-SDK parity)", async () => {
+    for (const provenance of [
+      { provenanceFidelity: "full", joins: [42] },
+      { provenanceFidelity: "full", tables: ["a", 42] },
+      { provenanceFidelity: "full", aggregations: "not-an-object" },
+    ]) {
+      const http = {
+        post: vi.fn().mockResolvedValue({ status: "completed", result: { sql: "select 1" }, provenance }),
+      } as unknown as HttpClient;
+      const client = new AkumaClient(http);
+      await expect(client.queryInteractive({ dialect: "postgres", prompt: "x" })).rejects.toMatchObject({
+        code: "INVALID_RESPONSE",
+      });
+    }
+  });
+
+  it("rejects completed provenance missing provenanceFidelity", async () => {
+    const http = {
+      post: vi.fn().mockResolvedValue({
+        status: "completed",
+        result: { sql: "select 1" },
+        provenance: {},
+      }),
+    } as unknown as HttpClient;
+
+    const client = new AkumaClient(http);
+    await expect(client.queryInteractive({ dialect: "postgres", prompt: "x" })).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+    });
+  });
+
+  it("tolerates off-shape provenance on future statuses (typed field dropped, raw preserved)", async () => {
+    const http = {
+      post: vi.fn().mockResolvedValue({ status: "deferred", provenance: "not-an-object" }),
+    } as unknown as HttpClient;
+
+    const client = new AkumaClient(http);
+    const response = await client.queryInteractive({ dialect: "postgres", prompt: "x" });
+
+    expect(response.status).toBe("deferred");
+    expect(response.provenance).toBeUndefined();
+    expect(response.rawResponse?.provenance).toBe("not-an-object");
+  });
+
   it("maps rejected interactive akuma query responses", async () => {
     const http = {
       post: vi.fn().mockResolvedValue({ status: "rejected", result: { sql: "select *", error: "invalid prompt" } }),
