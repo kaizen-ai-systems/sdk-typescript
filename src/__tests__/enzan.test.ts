@@ -385,6 +385,13 @@ describe("EnzanClient live-pricing admin (8.2-public)", () => {
               name: "manual",
               kind: "manual",
               enabled: true,
+              envAllowed: true,
+              effectiveEnabled: true,
+              manualOfferWriteEnabled: true,
+              requiresSecret: false,
+              secretConfigured: false,
+              credentialSource: "none",
+              hasLegacyDbSecret: false,
               refreshIntervalHours: 24,
               hasAdapter: true,
             },
@@ -410,6 +417,7 @@ describe("EnzanClient live-pricing admin (8.2-public)", () => {
     expect(providers).toHaveLength(1);
     expect(providers[0].hasAdapter).toBe(true);
     expect(providers[0].kind).toBe("manual");
+    expect(providers[0].manualOfferWriteEnabled).toBe(true);
     expect(http.post).toHaveBeenCalledWith("/v1/enzan/pricing/refresh", {});
     expect(http.get).toHaveBeenNthCalledWith(1, "/v1/enzan/pricing/refresh/log?limit=5");
     expect(http.get).toHaveBeenNthCalledWith(2, "/v1/enzan/pricing/providers");

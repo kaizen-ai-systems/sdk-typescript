@@ -229,6 +229,14 @@ export interface EnzanPricingProvider {
   name: string;
   kind: EnzanPricingProviderKind;
   enabled: boolean;
+  envAllowed?: boolean;
+  effectiveEnabled?: boolean;
+  manualOfferWriteEnabled?: boolean;
+  disabledReason?: string;
+  requiresSecret?: boolean;
+  secretConfigured?: boolean;
+  credentialSource?: "env" | "db" | "none" | (string & {});
+  hasLegacyDbSecret?: boolean;
   refreshIntervalHours: number;
   hasAdapter: boolean;
   /** Optional in OpenAPI; absent when the source has never run successfully. */
