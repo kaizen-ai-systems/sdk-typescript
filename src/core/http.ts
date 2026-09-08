@@ -31,9 +31,20 @@ export class HttpClient {
   }
 
   async request<T>(method: string, path: string, body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
+    const hasBody = body !== undefined;
+    // Serialize the body BEFORE opening the network try. A circular/BigInt body
+    // makes JSON.stringify throw a TypeError, which — if it happened inside the
+    // network try — would be mislabeled a NETWORK failure. This is a client-side
+    // request-construction error, so tag it as a plain KaizenError (no code).
+    let payload: string | undefined;
+    try {
+      payload = hasBody ? JSON.stringify(body) : undefined;
+    } catch (error) {
+      throw new KaizenError(error instanceof Error ? error.message : "Invalid request body");
+    }
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
-    const hasBody = body !== undefined;
 
     try {
       const headers = this.buildHeaders(method, hasBody);
@@ -47,7 +58,7 @@ export class HttpClient {
       const res = await fetch(`${this.baseUrl}${path}`, {
         method,
         headers,
-        body: hasBody ? JSON.stringify(body) : undefined,
+        body: payload,
         signal: controller.signal,
       });
       clearTimeout(timeoutId);
@@ -59,6 +70,26 @@ export class HttpClient {
       clearTimeout(timeoutId);
       if (error instanceof KaizenError) {
         throw error;
+      }
+      if (controller.signal.aborted) {
+        // Our request-timeout controller fired. Abort phrasing varies by runtime
+        // (Chrome/Firefox/Safari/undici), so tag a stable machine-readable code.
+        throw new KaizenError(
+          error instanceof Error ? error.message : "Request timed out",
+          undefined,
+          "TIMEOUT",
+        );
+      }
+      if (error instanceof TypeError) {
+        // A fetch that rejects WITHOUT an abort is a network-layer failure: the
+        // connection was dropped/reset/refused, or DNS/TLS/CORS failed. Browsers
+        // throw a TypeError here (Safari "Load failed", Chrome "Failed to fetch").
+        // Tag a stable code so the UI shows a clear message, not the raw browser
+        // string. (Aborts are handled above; KaizenErrors returned earlier; body
+        // serialization is guarded before the try.) Residual: a fetch-config
+        // TypeError (invalid header/URL at the fetch() call) also lands here and
+        // classifies as NETWORK — an unavoidable fetch-API limitation.
+        throw new KaizenError(error.message, undefined, "NETWORK");
       }
       throw new KaizenError(error instanceof Error ? error.message : "Unknown error");
     }

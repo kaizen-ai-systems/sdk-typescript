@@ -247,6 +247,7 @@ export interface EnzanPricingProvider {
 
 export interface EnzanGPUOfferUpsertPayload {
   provider: string;
+  /** Source-authored identity. Terminal `-<count>x` is the sole multi-GPU-per-instance encoding; otherwise one GPU per instance is assumed. */
   gpuType: string;
   displayName: string;
   region?: string;
@@ -333,6 +334,49 @@ export interface EnzanPricingOfferUpsertResponse {
   status: string;
   gpu?: EnzanGPUOffer;
   llm?: EnzanLLMOffer;
+}
+
+export type EnzanPricingRankingMode =
+  | "cheapest"
+  | "cheapest_under_anchor"
+  | "best_training_fit"
+  | "best_alternative";
+
+/**
+ * Filters active live GPU offers. Cluster sizes count buyable instances and
+ * hourly rates are per instance. A terminal `-<count>x` GPU type suffix is the
+ * number of GPUs in one buyable instance.
+ */
+export interface EnzanLiveOfferFilter {
+  gpuTypes?: string[];
+  /** Exact inclusion filters; omitted or empty means all providers. */
+  providers?: string[];
+  minClusterSize?: number;
+  trainingReady?: boolean;
+  regions?: string[];
+  commitmentTypes?: string[];
+  maxHourlyRate?: number;
+  anchorRateUSD?: number;
+}
+
+export interface EnzanPricingSearchRequest extends EnzanLiveOfferFilter {
+  /** `cheapest_under_anchor` requires `anchorRateUSD`; `best_training_fit` returns only training-ready offers. */
+  rankingMode?: EnzanPricingRankingMode;
+  /** Optional; omission defaults to 20. Explicit values must be integers from 1 through 100 inclusive; values outside that range return HTTP 400. */
+  limit?: number;
+}
+
+export interface EnzanPricingSearchResult extends EnzanGPUOffer {
+  freshness: string;
+  reasons: string[];
+}
+
+export interface EnzanPricingSearchResponse {
+  filter: EnzanLiveOfferFilter;
+  results: EnzanPricingSearchResult[];
+  freshness: string;
+  refreshedAt?: string;
+  sourceMix: Record<string, number>;
 }
 
 export interface APICostSummary {
@@ -532,7 +576,11 @@ export type EnzanSuggestedAction =
     }
   | { type: "view_optimizer"; label: string; window: TimeWindow }
   | { type: "view_model_pricing"; label: string }
-  | { type: "view_gpu_pricing"; label: string };
+  | { type: "view_gpu_pricing"; label: string }
+  | { type: "view_live_pricing"; label: string }
+  | { type: "refresh_pricing"; label: string }
+  | { type: "compare_clusters"; label: string }
+  | { type: "switch_to_options"; label: string };
 
 export interface EnzanChatResponse {
   conversationId: string;

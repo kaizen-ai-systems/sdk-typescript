@@ -20,6 +20,8 @@ import {
   EnzanLLMPricingUpsertRequest,
   EnzanPricingOfferUpsertRequest,
   EnzanPricingOfferUpsertResponse,
+  EnzanPricingSearchRequest,
+  EnzanPricingSearchResponse,
   EnzanPricingProvider,
   EnzanPricingRefreshLogEntry,
   EnzanPricingRefreshTriggerResponse,
@@ -330,6 +332,11 @@ export class EnzanClient {
     const raw = await this.http.get<Record<string, unknown>>("/v1/enzan/pricing/gpus");
     const rawRows = Array.isArray(raw.gpus) ? (raw.gpus as Record<string, unknown>[]) : [];
     return rawRows.map(mapGPUPricing);
+  }
+
+  /** Search active live GPU offers with deterministic server-side ranking. */
+  async searchPricing(req: EnzanPricingSearchRequest = {}): Promise<EnzanPricingSearchResponse> {
+    return this.http.post<EnzanPricingSearchResponse>("/v1/enzan/pricing/search", req);
   }
 
   /** Upsert one GPU pricing entry */

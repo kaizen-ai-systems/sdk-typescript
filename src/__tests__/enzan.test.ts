@@ -32,6 +32,9 @@ describe("8.2-public types are exported from package root", () => {
       g: import("../index").EnzanPricingProvider;
       h: import("../index").EnzanPricingRefreshLogEntry;
       i: import("../index").EnzanPricingRefreshTriggerResponse;
+      j: import("../index").EnzanLiveOfferFilter;
+      k: import("../index").EnzanPricingSearchRequest;
+      l: import("../index").EnzanPricingSearchResponse;
     };
     const _: _smoke | undefined = undefined;
     void _;
@@ -352,6 +355,59 @@ describe("EnzanClient pricing catalog", () => {
       hourly_rate_usd: 1.99,
       currency: undefined,
       active: undefined,
+    });
+  });
+});
+
+describe("EnzanClient live-pricing search", () => {
+  it("posts the exact filter and returns ranked live offers", async () => {
+    const response = {
+      filter: { gpuTypes: ["h100"], providers: ["runpod"], minClusterSize: 2 },
+      results: [
+        {
+          id: "offer-1",
+          provider: "runpod",
+          gpuType: "h100-8x",
+          displayName: "8x H100",
+          deploymentClass: "on_demand",
+          clusterSizeMin: 1,
+          clusterSizeMax: 8,
+          interconnectClass: "nvlink",
+          trainingReady: true,
+          hourlyRateUSD: 10,
+          currency: "USD",
+          sourceType: "adapter",
+          trustStatus: "verified",
+          fetchedAt: "2026-09-02T12:00:00Z",
+          firstSeenAt: "2026-09-02T12:00:00Z",
+          lastSeenAt: "2026-09-02T12:00:00Z",
+          active: true,
+          freshness: "fresh",
+          reasons: ["verified source"],
+        },
+      ],
+      freshness: "fresh",
+      refreshedAt: "2026-09-02T12:00:00Z",
+      sourceMix: { adapter: 1 },
+    };
+    const http = { get: vi.fn(), post: vi.fn().mockResolvedValue(response) } as unknown as HttpClient;
+    const client = new EnzanClient(http);
+    const result = await client.searchPricing({
+      gpuTypes: ["h100"],
+      providers: ["runpod"],
+      minClusterSize: 2,
+      rankingMode: "cheapest",
+      limit: 5,
+    });
+
+    expect(result.results[0].gpuType).toBe("h100-8x");
+    expect(result.sourceMix.adapter).toBe(1);
+    expect(http.post).toHaveBeenCalledWith("/v1/enzan/pricing/search", {
+      gpuTypes: ["h100"],
+      providers: ["runpod"],
+      minClusterSize: 2,
+      rankingMode: "cheapest",
+      limit: 5,
     });
   });
 });

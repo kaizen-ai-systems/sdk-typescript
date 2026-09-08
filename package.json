@@ -12,23 +12,40 @@
       "require": "./dist/index.js"
     }
   },
-  "files": ["dist", "README.md"],
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "scripts": {
     "build": "tsup src/index.ts --format cjs,esm --dts",
     "dev": "tsup src/index.ts --format cjs,esm --dts --watch",
     "test": "vitest run",
     "prepublishOnly": "npm run build"
   },
-  "keywords": ["kaizen", "akuma", "enzan", "sozo", "nl-to-sql", "gpu-cost", "synthetic-data", "ai"],
+  "keywords": [
+    "kaizen",
+    "akuma",
+    "enzan",
+    "sozo",
+    "nl-to-sql",
+    "gpu-cost",
+    "synthetic-data",
+    "ai"
+  ],
   "author": "Kaizen AI Systems",
   "license": "MIT",
-  "repository": { "type": "git", "url": "https://github.com/kaizen-ai-systems/sdk-typescript.git" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaizen-ai-systems/sdk-typescript.git"
+  },
   "homepage": "https://www.kaizenaisystems.com",
   "devDependencies": {
     "@types/node": "^22.0.0",
     "tsup": "^8.0.0",
     "typescript": "^5.7.0",
-    "vitest": "^2.0.0"
+    "vitest": "^3.2.7"
   },
-  "engines": { "node": ">=18.0.0" }
+  "engines": {
+    "node": ">=18.0.0"
+  }
 }
