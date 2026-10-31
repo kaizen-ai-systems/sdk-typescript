@@ -8,6 +8,7 @@ export interface HealthResponse {
   status: string;
   version: string;
   products: string[];
+  build?: { id: string } | null;
 }
 
 export class KaizenClient {
