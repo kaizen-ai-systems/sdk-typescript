@@ -8,6 +8,10 @@ export type AkumaSourceStatus = "syncing" | "active" | "error" | "schema_too_lar
 
 export interface Guardrails {
   readOnly?: boolean;
+  /** Canonical physical names in all modes; empty disables this check.
+   * Nonempty requires postgres/mysql extraction; unsupported SQL fails closed.
+   * Qualification is exact; unquoted Postgres entries fold, quoted entries are
+   * byte-exact, and MySQL is case-sensitive. See https://www.kaizenaisystems.com/docs for limits. */
   allowTables?: string[];
   denyTables?: string[];
   denyColumns?: string[];
