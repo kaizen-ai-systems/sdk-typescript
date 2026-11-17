@@ -469,3 +469,190 @@ describe("AkumaClient", () => {
     });
   });
 });
+
+// Recorded by API TestRespondAkumaInteractiveMetricRefusals.
+describe("saved metric contract", () => {
+ const refusals = [
+  {
+    "status": "rejected",
+    "metric": {
+      "applied": false,
+      "reason": "metric_not_sure",
+      "term": "order total"
+    },
+    "result": {
+      "sql": "",
+      "error": "No calculation was chosen, so no calculation ran and nothing was saved."
+    }
+  },
+  {
+    "status": "rejected",
+    "metric": {
+      "applied": false,
+      "reason": "metric_no_candidate",
+      "term": "order total"
+    },
+    "result": {
+      "sql": "",
+      "error": "Kaiclaw could not offer a checked calculation for this question, so no calculation ran."
+    }
+  },
+  {
+    "status": "rejected",
+    "metric": {
+      "applied": false,
+      "reason": "metric_request_unrecognized"
+    },
+    "result": {
+      "sql": "",
+      "error": "This question does not match the supported saved-calculation form, so no calculation ran."
+    }
+  },
+  {
+    "status": "rejected",
+    "metric": {
+      "applied": false,
+      "reason": "metric_unsupported_source"
+    },
+    "result": {
+      "sql": "",
+      "error": "Saved calculations need a Postgres data source, so no calculation ran."
+    }
+  },
+  {
+    "status": "rejected",
+    "metric": {
+      "applied": false,
+      "reason": "metric_needs_recheck",
+      "detail": "binding_changed",
+      "term": "order total",
+      "definitionId": "saved-id",
+      "version": 7
+    },
+    "result": {
+      "sql": "",
+      "error": "The table or source this calculation reads has changed since it was checked, so no calculation ran."
+    }
+  },
+  {
+    "status": "rejected",
+    "metric": {
+      "applied": false,
+      "reason": "metric_needs_recheck",
+      "detail": "binding_changed",
+      "term": "order total"
+    },
+    "result": {
+      "sql": "",
+      "error": "The table or source this calculation reads has changed since it was checked, so no calculation ran."
+    }
+  },
+  {
+    "status": "rejected",
+    "metric": {
+      "applied": false,
+      "reason": "metric_needs_recheck",
+      "detail": "recipe_invalid",
+      "term": "order total",
+      "definitionId": "saved-id",
+      "version": 7
+    },
+    "result": {
+      "sql": "",
+      "error": "This calculation is no longer valid or allowed for this source, so no calculation ran."
+    }
+  },
+  {
+    "status": "rejected",
+    "metric": {
+      "applied": false,
+      "reason": "metric_needs_recheck",
+      "detail": "recipe_invalid",
+      "term": "order total"
+    },
+    "result": {
+      "sql": "",
+      "error": "This calculation is no longer valid or allowed for this source, so no calculation ran."
+    }
+  },
+  {
+    "status": "rejected",
+    "metric": {
+      "applied": false,
+      "reason": "metric_target_unverified",
+      "term": "order total"
+    },
+    "result": {
+      "sql": "",
+      "error": "Kaiclaw could not confirm which database and schemas this source currently reads, so no calculation ran and no data was returned. Try again later, or ask without a saved calculation."
+    }
+  }
+];
+ it.each(refusals)("parses recorded rejection $metric.reason", async (body) => {
+   const http = { post: vi.fn().mockResolvedValue(body) } as unknown as HttpClient;
+   const result = await new AkumaClient(http).queryInteractive({ dialect:"postgres", prompt:"x" });
+   expect(result.status).toBe("rejected"); expect(result.result?.sql).toBe("");
+   expect(result.result?.error).toBe(body.result.error);
+   expect(result.metric).toEqual(body.metric); expect(result.rawResponse?.metric).toEqual(body.metric);
+ });
+});
+
+it("uses saved-metric types through the package entrypoint and preserves transport payloads", async () => {
+  const definition: import("../index").AkumaMetricDefinition = {
+    id:"v1", term:"order total", version:1, createdAt:"2026-11-14T00:00:00Z",
+    recipe:{table:"orders",measure:"total",dateColumn:"order_date",filter:null},
+    fieldStatus:{table:"shown",measure:"shown",date:"shown",filter:"chosen"},
+  };
+  const created = {definition, supersededVersion:null};
+  const post = vi.fn().mockResolvedValue({status:"completed",result:{sql:"SELECT 1"}});
+  const request = vi.fn().mockResolvedValue(created);
+  const get = vi.fn().mockResolvedValue({definitions:[definition]});
+  const http = {post,request,get} as unknown as HttpClient;
+  const client = new AkumaClient(http);
+  const fresh: import("../index").AkumaInteractiveQueryRequest = {dialect:"postgres",prompt:"x",metricAction:"teach"};
+  await client.queryInteractive(fresh);
+  expect(post).toHaveBeenLastCalledWith("/v1/akuma/queries/interactive",fresh);
+  await client.queryInteractive({dialect:"postgres",prompt:"x"});
+  expect(post.mock.calls.at(-1)?.[1]).not.toHaveProperty("metricAction");
+  await client.query(fresh);
+  expect(post).toHaveBeenLastCalledWith("/v1/akuma/query",{dialect:"postgres",prompt:"x"});
+  request.mockResolvedValueOnce({status:"completed",result:{sql:"SELECT 1"}});
+  await client.consumeClarification({clarificationToken:"token",optionId:"c1",idempotencyKey:"once"});
+  expect(request).toHaveBeenLastCalledWith("POST","/v1/akuma/queries/interactive",{clarificationToken:"token",optionId:"c1"},{"Idempotency-Key":"once"});
+  const token: import("../index").AkumaCreateMetricDefinitionRequest = {sourceId:"source",clarificationToken:"token",idempotencyKey:"key"};
+  expect((await client.createMetricDefinition(token)).definition.createdAt).toBe(definition.createdAt);
+  expect(request).toHaveBeenLastCalledWith("POST","/v1/akuma/metric-definitions",{sourceId:"source",clarificationToken:"token"},{"Idempotency-Key":"key"});
+  await client.createMetricDefinition({sourceId:"source",term:"order total",restoreVersion:1,expectedActiveVersion:null,idempotencyKey:"restore"});
+  expect(request).toHaveBeenLastCalledWith("POST","/v1/akuma/metric-definitions",{sourceId:"source",term:"order total",restoreVersion:1,expectedActiveVersion:null},{"Idempotency-Key":"restore"});
+  expect((await client.listMetricDefinitions("source &?")).definitions).toEqual([definition]);
+  expect(get).toHaveBeenLastCalledWith("/v1/akuma/metric-definitions?sourceId=source%20%26%3F");
+  request.mockResolvedValueOnce({definition});
+  expect((await client.forgetMetricDefinition("v1")).definition).toEqual(definition);
+  expect(request).toHaveBeenLastCalledWith("DELETE","/v1/akuma/metric-definitions/v1");
+});
+
+it.each([null,{column:"excluded",keep:false}])("parses typed/null/false metric candidates (%j)", async (filter) => {
+  const body = {status:"needs_clarification",clarification:{
+    clarificationToken:"token",question:"Calculation?",expiresAt:"2030-01-01T00:00:00Z",
+    options:[{id:"c1",label:"Calculation"},{id:"not_sure",label:"Not sure"}],kind:"metric_proposal",
+    metricCandidates:[{optionId:"c1",recipe:{table:"orders",measure:"total",dateColumn:"order_date",filter},
+      fieldStatus:{table:"shown",measure:"shown",date:"shown",filter:"chosen"},savedVersion:2}],
+  }};
+  const http = {post:vi.fn().mockResolvedValue(body)} as unknown as HttpClient;
+  const result = await new AkumaClient(http).queryInteractive({dialect:"postgres",prompt:"x"});
+  expect(result.clarification?.kind).toBe("metric_proposal");
+  expect(result.clarification?.metricCandidates?.[0].recipe.filter).toEqual(filter);
+  expect(result.clarification?.metricCandidates?.[0].savedVersion).toBe(2);
+  expect(result.rawResponse?.clarification).toEqual(body.clarification);
+});
+
+it.each(["token_not_found","token_not_eligible","source_mismatch","target_unverified","binding_changed","recipe_invalid","definition_changed","idempotency_key_reused","already_saved","active_limit_reached","history_limit_reached","version_not_found","definition_superseded","definition_not_found",undefined])("keeps metric code %s only in transport error.data", async (code) => {
+  const status = code === undefined ? 503 : ["token_not_found","version_not_found","definition_not_found"].includes(code) ? 404 : 409;
+  const body: Record<string,unknown> = {error:"fixed text",request_id:"req"};
+  if (code !== undefined) body.code = code;
+  vi.stubGlobal("fetch",vi.fn().mockResolvedValue(new Response(JSON.stringify(body),{status})));
+  try {
+    const client = new AkumaClient(new HttpClient({baseUrl:"https://example.test",apiKey:"test"}));
+    await expect(client.listMetricDefinitions("source")).rejects.toMatchObject({status,code:undefined,data:body});
+  } finally {vi.unstubAllGlobals();}
+});

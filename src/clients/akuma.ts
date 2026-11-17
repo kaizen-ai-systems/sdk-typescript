@@ -2,6 +2,11 @@ import { KaizenError } from "../core/errors";
 import { HttpClient } from "../core/http";
 import {
   AkumaClarification,
+  AkumaInteractiveQueryRequest,
+  AkumaCreateMetricDefinitionRequest,
+  AkumaCreateMetricDefinitionResponse,
+  AkumaListMetricDefinitionsResponse,
+  AkumaForgetMetricDefinitionResponse,
   AkumaCreateSourceRequest,
   AkumaExplainResponse,
   AkumaInteractiveConsumeRequest,
@@ -264,12 +269,16 @@ export class AkumaClient {
 
   /** Translate natural language to SQL */
   async query(req: AkumaQueryRequest): Promise<AkumaQueryResponse> {
-    return this.http.post<AkumaQueryResponse>("/v1/akuma/query", req);
+    // The legacy route takes no metricAction: send a copy without it, leaving
+    // the caller's object and every other member unchanged.
+    const body: Partial<AkumaInteractiveQueryRequest> = { ...req };
+    delete body.metricAction;
+    return this.http.post<AkumaQueryResponse>("/v1/akuma/query", body);
   }
 
   /** Run a fresh query through the interactive Akuma protocol. To consume a
    * needs_clarification response, use consumeClarification. */
-  async queryInteractive(req: AkumaQueryRequest): Promise<AkumaInteractiveQueryResponse> {
+  async queryInteractive(req: AkumaInteractiveQueryRequest): Promise<AkumaInteractiveQueryResponse> {
     const response = await this.http.post<unknown>("/v1/akuma/queries/interactive", req);
     return parseAkumaInteractiveResponse(response);
   }
@@ -298,6 +307,22 @@ export class AkumaClient {
       { "Idempotency-Key": req.idempotencyKey },
     );
     return parseAkumaInteractiveResponse(response);
+  }
+
+  async createMetricDefinition(req: AkumaCreateMetricDefinitionRequest): Promise<AkumaCreateMetricDefinitionResponse> {
+    if (!req || typeof req.idempotencyKey !== "string" || req.idempotencyKey.trim() === "") {
+      throw new KaizenError("idempotencyKey is required", undefined, "INVALID_REQUEST");
+    }
+    const { idempotencyKey, ...body } = req;
+    return this.http.request<AkumaCreateMetricDefinitionResponse>("POST", "/v1/akuma/metric-definitions", body, { "Idempotency-Key": idempotencyKey });
+  }
+
+  async listMetricDefinitions(sourceId: string): Promise<AkumaListMetricDefinitionsResponse> {
+    return this.http.get<AkumaListMetricDefinitionsResponse>(`/v1/akuma/metric-definitions?sourceId=${encodeURIComponent(sourceId)}`);
+  }
+
+  async forgetMetricDefinition(id: string): Promise<AkumaForgetMetricDefinitionResponse> {
+    return this.http.request<AkumaForgetMetricDefinitionResponse>("DELETE", `/v1/akuma/metric-definitions/${encodeURIComponent(id)}`);
   }
 
   /** Explain a SQL query in plain English */

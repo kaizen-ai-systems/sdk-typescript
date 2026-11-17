@@ -50,6 +50,8 @@ export interface AkumaClarificationOption {
 }
 
 export interface AkumaClarification {
+  kind?: "metric_proposal" | (string & {});
+  metricCandidates?: AkumaMetricCandidate[];
   clarificationToken: string;
   question: string;
   options: AkumaClarificationOption[];
@@ -108,6 +110,7 @@ export interface AkumaProvenance {
 }
 
 export interface AkumaInteractiveQueryResponse {
+  metric?: AkumaMetric;
   status: AkumaInteractiveQueryStatus;
   result?: AkumaQueryResponse;
   clarification?: AkumaClarification;
@@ -193,3 +196,46 @@ export interface AkumaSourceMutationResponse {
 }
 
 export type AkumaSchemaResponse = AkumaSourceMutationResponse;
+
+/** Existing ordinary query requests remain accepted by queryInteractive. */
+export interface AkumaInteractiveQueryRequest extends AkumaQueryRequest {
+  metricAction?: "teach" | "skip";
+}
+export interface AkumaMetricFilter { column: string; keep: boolean }
+export interface AkumaMetricRecipe { table: string; measure: string; dateColumn: string; filter: AkumaMetricFilter | null }
+export interface AkumaMetricFieldStatus { table: string; measure: string; date: string; filter: string }
+export interface AkumaMetricCandidate { optionId: string; recipe: AkumaMetricRecipe; fieldStatus: AkumaMetricFieldStatus; savedVersion?: number }
+export interface AkumaMetricDefinition { id: string; term: string; version: number; createdAt: string; recipe: AkumaMetricRecipe; fieldStatus: AkumaMetricFieldStatus }
+export interface AkumaMetricActive { id: string; version: number; recipeDigest: string }
+export interface AkumaMetricMonth { label: string; start: string; endExclusive: string }
+export interface AkumaMetricReadBackField { field: string; value: string; status: string }
+export interface AkumaMetricReadBack { fields: AkumaMetricReadBackField[]; checked: string[]; notVerified: string[] }
+/** Applied, then reason, identify the documented executed/note/refusal member sets. */
+export interface AkumaMetric {
+  applied: boolean;
+  reason?: string;
+  detail?: string;
+  term?: string;
+  definitionId?: string;
+  version?: number;
+  origin?: "saved" | "this_question" | (string & {});
+  recipe?: AkumaMetricRecipe;
+  recipeDigest?: string;
+  sqlDigest?: string;
+  month?: AkumaMetricMonth;
+  readBack?: AkumaMetricReadBack;
+  computedAt?: string;
+  status?: string;
+  activeAtCompletion?: AkumaMetricActive | null;
+  checkedAt?: string;
+  canonicalPrompt?: string;
+}
+export type AkumaCreateMetricDefinitionRequest = { sourceId: string; idempotencyKey: string } & (
+  { clarificationToken: string } |
+  { term: string; restoreVersion: number; expectedActiveVersion: number | null }
+);
+export interface AkumaCreateMetricDefinitionResponse { definition: AkumaMetricDefinition; supersededVersion: number | null }
+export interface AkumaListMetricDefinitionsResponse { definitions: AkumaMetricDefinition[] }
+export interface AkumaForgetMetricDefinitionResponse { definition: AkumaMetricDefinition }
+/** Present in transport error.data; never copied to the transport error's code. */
+export interface AkumaMetricCodeError { error: string; code: string; request_id: string }
