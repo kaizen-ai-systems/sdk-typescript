@@ -164,6 +164,8 @@ export interface AkumaSchemaRequest {
   tables: AkumaTable[];
 }
 
+export type AkumaSourceAdmissionMode = "full" | "probe_assisted" | "unknown";
+
 export interface AkumaSource {
   id: string;
   name: string;
@@ -175,6 +177,9 @@ export interface AkumaSource {
   lastSyncedAt?: string;
   createdAt: string;
   updatedAt: string;
+  admissionMode?: AkumaSourceAdmissionMode;
+  aboveCap?: boolean;
+  tableCountVisible?: number;
 }
 
 export interface AkumaCreateSourceRequest {

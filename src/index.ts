@@ -38,6 +38,7 @@ export type {
   AkumaSchemaRequest,
   AkumaSchemaResponse,
   AkumaSource,
+  AkumaSourceAdmissionMode,
   AkumaSourceMutationResponse,
   AkumaSourcesResponse,
   AkumaSourceStatus,

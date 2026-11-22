@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { AkumaClient } from "../clients/akuma";
 import { KaizenError } from "../core/errors";
 import { HttpClient } from "../core/http";
+import type { AkumaSource, AkumaSourceAdmissionMode } from "../index";
 
 describe("AkumaClient", () => {
   it("posts query payload to the akuma query endpoint", async () => {
@@ -447,9 +448,32 @@ describe("AkumaClient", () => {
     ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
   });
 
+  it("preserves source admission metadata and legacy omission", async () => {
+    const mode: AkumaSourceAdmissionMode = "full";
+    const source: AkumaSource = {
+      id: "src_123", name: "Warehouse", dialect: "postgres", isManual: false,
+      targetSchemas: ["public"], status: "syncing", createdAt: "2026-11-12T12:00:00Z",
+      updatedAt: "2026-11-12T12:00:00Z", admissionMode: mode, aboveCap: false,
+      tableCountVisible: 0,
+    };
+    const http = {
+      get: vi.fn().mockResolvedValue({ sources: [source, { id: "legacy" }] }),
+    } as unknown as HttpClient;
+    const response = await new AkumaClient(http).listSources();
+    expect(http.get).toHaveBeenCalledWith("/v1/akuma/sources");
+    expect(response.sources[0].admissionMode).toBe("full");
+    expect(response.sources[0].aboveCap).toBe(false);
+    expect(response.sources[0].tableCountVisible).toBe(0);
+    expect(response.sources[1].admissionMode).toBeUndefined();
+    expect(response.sources[1].aboveCap).toBeUndefined();
+    expect(response.sources[1].tableCountVisible).toBeUndefined();
+  });
+
   it("creates a live source", async () => {
     const http = {
-      post: vi.fn().mockResolvedValue({ status: "syncing", sourceId: "src_123" }),
+      post: vi.fn().mockResolvedValue({ status: "syncing", sourceId: "src_123", source: {
+        id: "src_123", admissionMode: "full", aboveCap: false, tableCountVisible: 0,
+      } }),
     } as unknown as HttpClient;
 
     const client = new AkumaClient(http);
@@ -461,6 +485,9 @@ describe("AkumaClient", () => {
     });
 
     expect(response.sourceId).toBe("src_123");
+    expect(response.source?.admissionMode).toBe("full");
+    expect(response.source?.aboveCap).toBe(false);
+    expect(response.source?.tableCountVisible).toBe(0);
     expect(http.post).toHaveBeenCalledWith("/v1/akuma/sources", {
       name: "Warehouse",
       dialect: "postgres",
