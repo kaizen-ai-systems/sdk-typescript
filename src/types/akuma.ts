@@ -41,6 +41,7 @@ export type AkumaInteractiveQueryStatus =
   | "completed"
   | "rejected"
   | "needs_clarification"
+  | "abstained"
   | (string & {});
 
 export interface AkumaClarificationOption {
@@ -112,9 +113,15 @@ export interface AkumaProvenance {
 export interface AkumaInteractiveQueryResponse {
   metric?: AkumaMetric;
   status: AkumaInteractiveQueryStatus;
+  /** On abstained, absent except for an oversized clarification replay's
+   * placeholder: exactly `sql: ""` and a non-empty `warnings`, nothing else. */
   result?: AkumaQueryResponse;
   clarification?: AkumaClarification;
   provenance?: AkumaProvenance;
+  /** Set, possibly empty, on completed, rejected and abstained envelopes executed
+   * while confirmed lookup decodes were enabled; absent when the server omits them. */
+  confirmedSemantics?: AkumaConfirmedSemantic[];
+  driftedSemantics?: AkumaConfirmedDecodeDrift[];
   rawResponse?: Record<string, unknown>;
 }
 
@@ -244,3 +251,126 @@ export interface AkumaListMetricDefinitionsResponse { definitions: AkumaMetricDe
 export interface AkumaForgetMetricDefinitionResponse { definition: AkumaMetricDefinition }
 /** Present in transport error.data; never copied to the transport error's code. */
 export interface AkumaMetricCodeError { error: string; code: string; request_id: string }
+
+/** A confirmed decode the final executed SQL was proven to apply (value-free). */
+export interface AkumaConfirmedSemantic {
+  id: string;
+  version: number;
+  sourceSchema: string;
+  sourceTable: string;
+  sourceColumn: string;
+  proofKind: "proven_join" | "proven_literal" | "proven_both" | (string & {});
+  confirmedBy: string;
+  confirmedAt: string;
+  promotionRecordDigest: string;
+}
+export interface AkumaConfirmedDecodeColumn { sourceSchema: string; sourceTable: string; sourceColumn: string }
+/** A confirmed decode that was not used, with a fixed value-free reason. `version`
+ * and `target` are present only once the stored row authenticated them. */
+export interface AkumaConfirmedDecodeDrift {
+  id?: string;
+  version?: number;
+  target?: AkumaConfirmedDecodeColumn;
+  reason: string;
+}
+export interface AkumaConfirmedDecodeTarget extends AkumaConfirmedDecodeColumn {
+  lookupSchema: string;
+  lookupTable: string;
+  codeColumn: string;
+  labelColumn: string;
+  /** Omitted for a scopeless lookup. */
+  scopeColumn?: string;
+}
+/** The owner's confirmed meanings; categoryOrScope is null for a scopeless lookup. */
+export interface AkumaConfirmedDecodeSelection { categoryOrScope: string | null; codeToMeaning: Record<string, string> }
+export interface AkumaConfirmedDecodeDigests {
+  evidenceDigest: string;
+  proposalDigest: string;
+  verificationDigest: string;
+  promotionRecordDigest?: string;
+  objectSchemaFingerprint: string;
+  targetBindingDigest: string;
+  lookupDataSha256?: string;
+}
+export interface AkumaConfirmedDecodeCheck {
+  name: string;
+  outcome: "passed" | "contradicted" | "inconclusive" | (string & {});
+  reason: string;
+  truncated: boolean;
+}
+/** An advisory, value-free Check warning; `competingScopeCount`, when present, is at least 1. */
+export interface AkumaConfirmedDecodeWarning { code: string; alternateLabelColumns?: string[]; competingScopeCount?: number }
+export interface AkumaCheckConfirmedDecodeRequest {
+  sourceSchema: string;
+  sourceTable: string;
+  sourceColumn: string;
+  lookupSchema: string;
+  lookupTable: string;
+  codeColumn: string;
+  labelColumn: string;
+  scopeColumn?: string;
+  categoryOrScope?: string | null;
+  guardrails?: Guardrails;
+}
+export interface AkumaCheckConfirmedDecodeCompatibleResponse {
+  verdict: "DataCompatible";
+  verificationId: string;
+  expiresAt: string;
+  /** The column's active version when checked (0 when none); pass to Confirm. */
+  expectedActiveVersion: number;
+  target: AkumaConfirmedDecodeTarget;
+  preview: AkumaConfirmedDecodeSelection;
+  warnings: AkumaConfirmedDecodeWarning[];
+  checks: AkumaConfirmedDecodeCheck[];
+  digests: AkumaConfirmedDecodeDigests;
+}
+/** A value-free refusal; nothing is staged. */
+export interface AkumaCheckConfirmedDecodeRefusedResponse {
+  verdict: "Contradicted" | "Inconclusive";
+  reason: string;
+  failedCheck: string;
+  target?: AkumaConfirmedDecodeTarget;
+  checks: AkumaConfirmedDecodeCheck[];
+}
+/** A verdict this SDK version does not know (for example a future one). It is
+ * never confirmable; handle it generically. */
+export interface AkumaCheckConfirmedDecodeUnknownResponse {
+  verdict: string;
+  checks: AkumaConfirmedDecodeCheck[];
+}
+/** A Check verdict. The open Unknown branch keeps the union sound but stops a
+ * plain `verdict ===` comparison from narrowing it: narrow with
+ * `isAkumaCheckDataCompatible` and `isAkumaCheckRefused`. */
+export type AkumaCheckConfirmedDecodeResponse =
+  | AkumaCheckConfirmedDecodeCompatibleResponse
+  | AkumaCheckConfirmedDecodeRefusedResponse
+  | AkumaCheckConfirmedDecodeUnknownResponse;
+/** idempotencyKey is required and sent only as the Idempotency-Key header. */
+export interface AkumaConfirmConfirmedDecodeRequest { verificationId: string; expectedActiveVersion: number; idempotencyKey: string }
+export interface AkumaRevokeConfirmedDecodeRequest { expectedActiveVersion: number }
+export interface AkumaConfirmedDecodeSummary {
+  id: string;
+  sourceId: string;
+  version: number;
+  supersededVersion: number | null;
+  state: "human_confirmed" | (string & {});
+  /** True on a same-key Confirm replay (HTTP 200). */
+  replayed: boolean;
+  target: AkumaConfirmedDecodeColumn;
+  confirmedAt: string;
+  endedAt?: string;
+  endReason?: "revoked" | "superseded" | (string & {});
+  digests: AkumaConfirmedDecodeDigests;
+}
+export interface AkumaConfirmedDecodeMutationResponse { confirmedDecode: AkumaConfirmedDecodeSummary }
+export interface AkumaActiveConfirmedDecode {
+  id: string;
+  version: number;
+  confirmedAt: string;
+  target: AkumaConfirmedDecodeTarget;
+  selection: AkumaConfirmedDecodeSelection;
+  digests: AkumaConfirmedDecodeDigests;
+}
+export interface AkumaListConfirmedDecodesResponse { active: AkumaActiveConfirmedDecode[]; drifted: AkumaConfirmedDecodeDrift[] }
+/** Present in transport error.data; never copied to the transport error's code. */
+export interface AkumaConfirmedDecodeCodeError { error: string; code: string; request_id: string }

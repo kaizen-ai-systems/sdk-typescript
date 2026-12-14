@@ -27,6 +27,26 @@ export type {
   AkumaListMetricDefinitionsResponse,
   AkumaForgetMetricDefinitionResponse,
   AkumaMetricCodeError,
+  AkumaConfirmedSemantic,
+  AkumaConfirmedDecodeColumn,
+  AkumaConfirmedDecodeDrift,
+  AkumaConfirmedDecodeTarget,
+  AkumaConfirmedDecodeSelection,
+  AkumaConfirmedDecodeDigests,
+  AkumaConfirmedDecodeCheck,
+  AkumaConfirmedDecodeWarning,
+  AkumaCheckConfirmedDecodeRequest,
+  AkumaCheckConfirmedDecodeCompatibleResponse,
+  AkumaCheckConfirmedDecodeRefusedResponse,
+  AkumaCheckConfirmedDecodeUnknownResponse,
+  AkumaCheckConfirmedDecodeResponse,
+  AkumaConfirmConfirmedDecodeRequest,
+  AkumaRevokeConfirmedDecodeRequest,
+  AkumaConfirmedDecodeSummary,
+  AkumaConfirmedDecodeMutationResponse,
+  AkumaActiveConfirmedDecode,
+  AkumaListConfirmedDecodesResponse,
+  AkumaConfirmedDecodeCodeError,
   AkumaColumn,
   AkumaExplainResponse,
   AkumaForeignKey,
@@ -120,7 +140,7 @@ export type {
   SozoSchemaInfo,
 } from "./types/sozo";
 
-export { AkumaClient } from "./clients/akuma";
+export { AkumaClient, isAkumaCheckDataCompatible, isAkumaCheckRefused } from "./clients/akuma";
 export { EnzanClient } from "./clients/enzan";
 export { SozoClient } from "./clients/sozo";
 export { KaizenClient } from "./client";

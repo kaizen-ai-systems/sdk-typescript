@@ -1,8 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import { AkumaClient } from "../clients/akuma";
+import { isAkumaCheckDataCompatible, isAkumaCheckRefused } from "../index";
 import { KaizenError } from "../core/errors";
 import { HttpClient } from "../core/http";
 import type { AkumaSource, AkumaSourceAdmissionMode } from "../index";
+
+/** Shallow copy of `value` with `key` removed (for "missing required key" cases). */
+const without = <T extends Record<string, unknown>>(value: T, key: keyof T & string): Record<string, unknown> => {
+  const copy: Record<string, unknown> = { ...value };
+  delete copy[key];
+  return copy;
+};
 
 describe("AkumaClient", () => {
   it("posts query payload to the akuma query endpoint", async () => {
@@ -682,4 +690,595 @@ it.each(["token_not_found","token_not_eligible","source_mismatch","target_unveri
     const client = new AkumaClient(new HttpClient({baseUrl:"https://example.test",apiKey:"test"}));
     await expect(client.listMetricDefinitions("source")).rejects.toMatchObject({status,code:undefined,data:body});
   } finally {vi.unstubAllGlobals();}
+});
+
+describe("confirmed lookup decodes", () => {
+  const driftTarget = { sourceSchema: "public", sourceTable: "orders", sourceColumn: "status_code" };
+  const decodeTarget = {
+    ...driftTarget,
+    lookupSchema: "public",
+    lookupTable: "status_codes",
+    codeColumn: "code",
+    labelColumn: "label",
+  };
+  const digests = { evidenceDigest: "e", proposalDigest: "p", verificationDigest: "v", objectSchemaFingerprint: "o", targetBindingDigest: "t" };
+  const semantic = {
+    id: "c1",
+    version: 3,
+    ...driftTarget,
+    proofKind: "proven_join",
+    confirmedBy: "u1",
+    confirmedAt: "2026-12-01T00:00:00Z",
+    promotionRecordDigest: "sha256:p",
+  };
+  const interactive = (body: unknown) =>
+    new AkumaClient({ post: vi.fn().mockResolvedValue(body) } as unknown as HttpClient).queryInteractive({
+      dialect: "postgres",
+      prompt: "x",
+      mode: "sql-and-results",
+    });
+  const summary = (replayed: boolean) => ({
+    confirmedDecode: {
+      id: "d1",
+      sourceId: "s1",
+      version: 1,
+      supersededVersion: null,
+      state: "human_confirmed",
+      replayed,
+      target: driftTarget,
+      confirmedAt: "2026-12-01T00:00:00Z",
+      digests: { ...digests, promotionRecordDigest: "r" },
+    },
+  });
+
+  it("parses an abstained envelope", async () => {
+    const body = {
+      status: "abstained",
+      metric: { applied: false, reason: "skipped_by_user", term: "order total" },
+      confirmedSemantics: [],
+      driftedSemantics: [
+        { id: "d1", version: 2, target: driftTarget, reason: "lookup_data_drifted" },
+        { id: "d2", reason: "mac_invalid" },
+      ],
+    };
+    const result = await interactive(body);
+    expect(result.status).toBe("abstained");
+    expect(result.result).toBeUndefined();
+    expect(result.clarification).toBeUndefined();
+    expect(result.provenance).toBeUndefined();
+    expect(result.metric).toEqual(body.metric);
+    expect(result.confirmedSemantics).toEqual([]);
+    expect(result.driftedSemantics).toEqual(body.driftedSemantics);
+    expect(result.rawResponse).toBe(body);
+  });
+
+  it("parses confirmedSemantics on completed and omits both arrays when the feature is off", async () => {
+    const result = await interactive({
+      status: "completed",
+      result: { sql: "SELECT 1" },
+      confirmedSemantics: [semantic],
+      driftedSemantics: [{ reason: "row_unreadable" }],
+    });
+    expect(result.confirmedSemantics).toEqual([semantic]);
+    expect(result.driftedSemantics).toEqual([{ reason: "row_unreadable" }]);
+    const off = await interactive({ status: "rejected", result: { sql: "", error: "refused" } });
+    expect(off.confirmedSemantics).toBeUndefined();
+    expect(off.driftedSemantics).toBeUndefined();
+  });
+
+  const envelopes = [
+    { status: "completed", result: { sql: "SELECT 1" } },
+    { status: "rejected", result: { sql: "", error: "refused" } },
+    { status: "abstained" },
+  ];
+  const malformed: Record<string, unknown>[] = [
+    { confirmedSemantics: "none" },
+    { confirmedSemantics: {} },
+    { confirmedSemantics: [1] },
+    { confirmedSemantics: [null] },
+    { confirmedSemantics: [{ id: "" }] },
+    { confirmedSemantics: [{ id: "c1", version: "3" }] },
+    { driftedSemantics: "none" },
+    { driftedSemantics: ["mac_invalid"] },
+    { driftedSemantics: [{ id: "d1" }] },
+    { driftedSemantics: [{ reason: "mac_invalid", target: "public.orders" }] },
+    { driftedSemantics: [{ reason: "mac_invalid", version: 1.5 }] },
+    { driftedSemantics: [{ reason: "mac_invalid", target: { sourceTable: 7 } }] },
+    // R2: incomplete confirmed proof and incomplete drifts fail closed.
+    { confirmedSemantics: [{ id: "c1" }] },
+    { confirmedSemantics: [{}] },
+    { confirmedSemantics: [{ ...semantic, version: 0 }] },
+    { confirmedSemantics: [{ ...semantic, promotionRecordDigest: " " }] },
+    { driftedSemantics: [{}] },
+    { driftedSemantics: [{ reason: "mac_invalid", id: "" }] },
+    { driftedSemantics: [{ reason: "mac_invalid", version: 0 }] },
+    { driftedSemantics: [{ reason: "mac_invalid", target: { sourceSchema: "public", sourceTable: "orders" } }] },
+  ];
+  it.each(envelopes.flatMap((envelope) => malformed.map((member) => [envelope.status, { ...envelope, ...member }] as const)))(
+    "rejects malformed confirmed-decode arrays on %s (%j)",
+    async (_status, body) => {
+      await expect(interactive(body)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    },
+  );
+
+  it("drops tolerated null drift members so the typed result never holds null", async () => {
+    const nulled = { reason: "mac_invalid", id: null, version: null, target: null };
+    const result = await interactive({
+      status: "completed",
+      result: { sql: "SELECT 1" },
+      confirmedSemantics: [],
+      driftedSemantics: [nulled],
+    });
+    const drift = result.driftedSemantics?.[0];
+    expect(drift).toEqual({ reason: "mac_invalid" });
+    expect(drift?.version !== undefined).toBe(false);
+    expect(drift?.version?.toFixed()).toBeUndefined();
+    expect(drift?.id).toBeUndefined();
+    expect(drift?.target).toBeUndefined();
+    // The raw envelope keeps the wire bytes.
+    expect((result.rawResponse?.driftedSemantics as unknown[])[0]).toEqual(nulled);
+    const list = await new AkumaClient({
+      get: vi.fn().mockResolvedValue({ active: [], drifted: [nulled] }),
+    } as unknown as HttpClient).listConfirmedDecodes("s1");
+    expect(list.drifted).toEqual([{ reason: "mac_invalid" }]);
+    expect(list.drifted[0].version !== undefined).toBe(false);
+    expect(list.drifted[0].version?.toFixed()).toBeUndefined();
+  });
+
+  it("keeps confirmed-decode arrays raw on a future status", async () => {
+    const body = { status: "deferred", confirmedSemantics: "reshaped", driftedSemantics: 7 };
+    const result = await interactive(body);
+    expect(result.confirmedSemantics).toBeUndefined();
+    expect(result.driftedSemantics).toBeUndefined();
+    expect(result.rawResponse?.confirmedSemantics).toBe("reshaped");
+    expect(result.rawResponse?.driftedSemantics).toBe(7);
+  });
+
+  it("drives check, confirm, revoke and list through the package entrypoint", async () => {
+    const base = "/v1/akuma/sources/src%2F1%20x/confirmed-decodes";
+    const compatible = {
+      verdict: "DataCompatible",
+      verificationId: "ver1",
+      expiresAt: "2026-12-01T00:15:00Z",
+      expectedActiveVersion: 0,
+      target: decodeTarget,
+      preview: { categoryOrScope: null, codeToMeaning: { A: "Active" } },
+      warnings: [],
+      checks: [],
+      digests: { ...digests, lookupDataSha256: "l" },
+    };
+    const refused = {
+      verdict: "Contradicted",
+      reason: "label_mismatch",
+      failedCheck: "label_agreement",
+      checks: [{ name: "label_agreement", outcome: "contradicted", reason: "label_mismatch", truncated: false }],
+    };
+    const listed = {
+      active: [
+        {
+          id: "d1",
+          version: 1,
+          confirmedAt: "2026-12-01T00:00:00Z",
+          target: decodeTarget,
+          selection: { categoryOrScope: "retail", codeToMeaning: { A: "Active" } },
+          digests: { ...digests, promotionRecordDigest: "r", lookupDataSha256: "l" },
+        },
+      ],
+      drifted: [{ id: "d2", reason: "mac_invalid" }],
+    };
+    const post = vi.fn().mockResolvedValueOnce(compatible).mockResolvedValueOnce(refused).mockResolvedValueOnce(summary(false));
+    const request = vi.fn().mockResolvedValueOnce(summary(false)).mockResolvedValueOnce(summary(true));
+    const get = vi.fn().mockResolvedValue(listed);
+    const client = new AkumaClient({ post, request, get } as unknown as HttpClient);
+    const source = "src/1 x";
+    const checkRequest: import("../index").AkumaCheckConfirmedDecodeRequest = {
+      sourceSchema: "public",
+      sourceTable: "orders",
+      sourceColumn: "status_code",
+      lookupSchema: "public",
+      lookupTable: "status_codes",
+      codeColumn: "code",
+      labelColumn: "label",
+      guardrails: { readOnly: true },
+    };
+
+    const check: import("../index").AkumaCheckConfirmedDecodeResponse = await client.checkConfirmedDecode(source, checkRequest);
+    expect(post).toHaveBeenLastCalledWith(`${base}/check`, checkRequest);
+    expect(check.verdict).toBe("DataCompatible");
+    if (!isAkumaCheckDataCompatible(check)) throw new Error("narrowing");
+    expect(check.verificationId).toBe("ver1");
+    expect(check.expectedActiveVersion).toBe(0);
+    expect(check.preview.categoryOrScope).toBeNull();
+    expect(check.preview.codeToMeaning).toEqual({ A: "Active" });
+    expect(check.target.scopeColumn).toBeUndefined();
+
+    const refusal = await client.checkConfirmedDecode(source, checkRequest);
+    expect(refusal.verdict).toBe("Contradicted");
+    if (!isAkumaCheckRefused(refusal)) throw new Error("narrowing");
+    expect(refusal.failedCheck).toBe("label_agreement");
+    expect(refusal.target).toBeUndefined();
+    expect(refusal).not.toHaveProperty("verificationId");
+
+    const confirmRequest: import("../index").AkumaConfirmConfirmedDecodeRequest = {
+      verificationId: "ver1",
+      expectedActiveVersion: 0,
+      idempotencyKey: "confirm-key",
+    };
+    const created = await client.confirmConfirmedDecode(source, confirmRequest);
+    expect(request).toHaveBeenLastCalledWith(
+      "POST",
+      `${base}/confirm`,
+      { verificationId: "ver1", expectedActiveVersion: 0 },
+      { "Idempotency-Key": "confirm-key" },
+    );
+    expect(created.confirmedDecode.replayed).toBe(false);
+    expect(created.confirmedDecode.supersededVersion).toBeNull();
+    const replay = await client.confirmConfirmedDecode(source, confirmRequest);
+    expect(replay.confirmedDecode.replayed).toBe(true);
+    expect(replay.confirmedDecode.id).toBe(created.confirmedDecode.id);
+
+    const revoked = await client.revokeConfirmedDecode(source, "d/1", { expectedActiveVersion: 1 });
+    expect(post).toHaveBeenLastCalledWith(`${base}/d%2F1/revoke`, { expectedActiveVersion: 1 });
+    expect(revoked.confirmedDecode.id).toBe("d1");
+
+    const list: import("../index").AkumaListConfirmedDecodesResponse = await client.listConfirmedDecodes(source);
+    expect(get).toHaveBeenLastCalledWith(base);
+    expect(list).toEqual(listed);
+  });
+
+  it("refuses empty ids and a missing idempotency key before any request", async () => {
+    const post = vi.fn();
+    const request = vi.fn();
+    const get = vi.fn();
+    const client = new AkumaClient({ post, request, get } as unknown as HttpClient);
+    const checkRequest = {
+      sourceSchema: "a",
+      sourceTable: "b",
+      sourceColumn: "c",
+      lookupSchema: "d",
+      lookupTable: "e",
+      codeColumn: "f",
+      labelColumn: "g",
+    };
+    const calls = [
+      () => client.checkConfirmedDecode(" ", checkRequest),
+      () => client.confirmConfirmedDecode("", { verificationId: "v", expectedActiveVersion: 0, idempotencyKey: "k" }),
+      () => client.confirmConfirmedDecode("s1", { verificationId: "v", expectedActiveVersion: 0, idempotencyKey: "  " }),
+      () => client.revokeConfirmedDecode("s1", "", { expectedActiveVersion: 1 }),
+      () => client.revokeConfirmedDecode("", "d1", { expectedActiveVersion: 1 }),
+      () => client.listConfirmedDecodes(""),
+      // A null request is refused locally too.
+      () => client.checkConfirmedDecode("s1", null as unknown as import("../index").AkumaCheckConfirmedDecodeRequest),
+      () => client.confirmConfirmedDecode("s1", null as unknown as import("../index").AkumaConfirmConfirmedDecodeRequest),
+      () => client.revokeConfirmedDecode("s1", "d1", null as unknown as import("../index").AkumaRevokeConfirmedDecodeRequest),
+    ];
+    for (const call of calls) {
+      await expect(call()).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    }
+    expect(post).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { verdict: "" },
+    { verdict: "DataCompatible", checks: [] },
+    { verdict: "Contradicted", checks: "none" },
+  ])("rejects a malformed check response (%j)", async (body) => {
+    const client = new AkumaClient({ post: vi.fn().mockResolvedValue(body) } as unknown as HttpClient);
+    await expect(
+      client.checkConfirmedDecode("s1", {
+        sourceSchema: "a",
+        sourceTable: "b",
+        sourceColumn: "c",
+        lookupSchema: "d",
+        lookupTable: "e",
+        codeColumn: "f",
+        labelColumn: "g",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
+
+  it.each([
+    ["invalid_request", 400],
+    ["idempotency_key_required", 400],
+    ["identifier_invalid", 400],
+    ["source_not_found", 404],
+    ["verification_not_found", 404],
+    ["decode_not_found", 404],
+    ["version_conflict", 409],
+    ["idempotency_conflict", 409],
+    ["source_not_full_admission", 409],
+    ["target_unverified", 409],
+    ["verification_expired", 410],
+    ["integrity_failure", 500],
+    ["source_unavailable", 502],
+    ["confirmed_decodes_unavailable", 503],
+  ] as const)("keeps confirmed-decode code %s only in transport error.data", async (code, status) => {
+    const body = { error: "fixed text", code, request_id: "req" };
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(body), { status, headers: { "Cache-Control": "no-store" } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = new AkumaClient(new HttpClient({ baseUrl: "https://example.test", apiKey: "test" }));
+      await expect(
+        client.confirmConfirmedDecode("s1", { verificationId: "v", expectedActiveVersion: 0, idempotencyKey: "key" }),
+      ).rejects.toMatchObject({ status, code: undefined, data: body });
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe("https://example.test/v1/akuma/sources/s1/confirmed-decodes/confirm");
+      expect(new Headers(init.headers).get("Idempotency-Key")).toBe("key");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  const oversizedAbstainedReplay = {
+    status: "abstained",
+    result: {
+      sql: "",
+      warnings: [
+        // buildAkumaOversizedReplayPlaceholderWithSQL("abstained", "", 1048577):
+        // one byte over the 1 MiB replay cap.
+        "result too large for idempotent replay (1048577 bytes > 1048576-byte cap); the original consume returned the full result, but replays preserve only the SQL — re-execute it directly to recover the rows.",
+      ],
+    },
+  };
+
+  it("accepts the warning-only oversized abstained replay placeholder", async () => {
+    const result = await interactive(oversizedAbstainedReplay);
+    expect(result.status).toBe("abstained");
+    expect(result.result).toEqual(oversizedAbstainedReplay.result);
+    expect(result.confirmedSemantics).toBeUndefined();
+    expect(result.driftedSemantics).toBeUndefined();
+    const nulled = await interactive({ status: "abstained", result: null, confirmedSemantics: [], driftedSemantics: [] });
+    expect(nulled.result).toBeUndefined();
+  });
+
+  it.each([
+    { status: "abstained", result: { sql: "SELECT 1" } },
+    { status: "abstained", result: { sql: "SELECT 1", warnings: ["too large"] } },
+    { status: "abstained", result: { sql: "", warnings: ["too large"], rows: [{ n: 1 }] } },
+    { status: "abstained", result: { sql: "", warnings: ["too large"], columns: ["n"] } },
+    { status: "abstained", result: { sql: "", warnings: ["too large"], explanation: "counts orders" } },
+    { status: "abstained", result: { sql: "", warnings: ["too large"], tables: ["orders"] } },
+    { status: "abstained", result: { sql: "" } },
+    { status: "abstained", result: { sql: "", warnings: [] } },
+    { status: "abstained", result: { sql: "", warnings: [""] } },
+    { status: "abstained", result: "SELECT 1" },
+    { status: "abstained", confirmedSemantics: [semantic], driftedSemantics: [] },
+    { status: "abstained", clarification: { clarificationToken: "t" } },
+    { status: "abstained", provenance: { provenanceFidelity: "full" } },
+    // R3: the placeholder is exactly {sql: "", warnings: [...]}; clarification
+    // and provenance are refused even when null.
+    { status: "abstained", result: { sql: "", warnings: ["w"], answer: "leaked" } },
+    { status: "abstained", result: { SQL: "SELECT 1", sql: "", warnings: ["w"] } },
+    { status: "abstained", result: { sql: "", warnings: ["w"], error: "" } },
+    { status: "abstained", result: { warnings: ["w"] } },
+    { status: "abstained", result: { sql: null, warnings: ["w"] } },
+    { status: "abstained", result: { sql: "", warnings: [null] } },
+    { status: "abstained", clarification: null },
+    { status: "abstained", provenance: null },
+  ])("rejects an answer-bearing or claim-bearing abstained envelope (%j)", async (body) => {
+    await expect(interactive(body)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
+
+  it("rejects a confirmed claim on a rejected envelope", async () => {
+    const rejected = { status: "rejected", result: { sql: "", error: "refused" } };
+    await expect(interactive({ ...rejected, confirmedSemantics: [semantic], driftedSemantics: [] })).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+    });
+    const empty = await interactive({ ...rejected, confirmedSemantics: [], driftedSemantics: [] });
+    expect(empty.confirmedSemantics).toEqual([]);
+  });
+
+  const checkRequest = {
+    sourceSchema: "a",
+    sourceTable: "b",
+    sourceColumn: "c",
+    lookupSchema: "d",
+    lookupTable: "e",
+    codeColumn: "f",
+    labelColumn: "g",
+  };
+  const check = (body: unknown) =>
+    new AkumaClient({ post: vi.fn().mockResolvedValue(body) } as unknown as HttpClient).checkConfirmedDecode("s1", checkRequest);
+  const compatibleCheck = {
+    verdict: "DataCompatible",
+    verificationId: "ver1",
+    expiresAt: "2026-12-01T00:15:00Z",
+    expectedActiveVersion: 0,
+    target: decodeTarget,
+    preview: { categoryOrScope: null, codeToMeaning: { A: "Active" } },
+    warnings: [],
+    checks: [],
+    digests,
+  };
+
+  it("preserves an explicit expectedActiveVersion 0 and an empty failedCheck", async () => {
+    const compatible = await check(compatibleCheck);
+    if (!isAkumaCheckDataCompatible(compatible)) throw new Error("narrowing");
+    expect(compatible.expectedActiveVersion).toBe(0);
+    expect(compatible.warnings).toEqual([]);
+    const refused = await check({ verdict: "Inconclusive", reason: "verification_error", failedCheck: "", checks: [] });
+    if (!isAkumaCheckRefused(refused)) throw new Error("narrowing");
+    expect(refused.failedCheck).toBe("");
+  });
+
+  it.each([
+    without(compatibleCheck, "expectedActiveVersion"),
+    { ...compatibleCheck, expectedActiveVersion: null },
+    { ...compatibleCheck, expectedActiveVersion: false },
+    { ...compatibleCheck, expectedActiveVersion: -1 },
+    { ...compatibleCheck, verificationId: " " },
+    { ...compatibleCheck, expiresAt: "" },
+    { ...compatibleCheck, warnings: undefined },
+    { ...compatibleCheck, checks: undefined },
+    { ...compatibleCheck, target: { ...decodeTarget, labelColumn: "" } },
+    { ...compatibleCheck, preview: { categoryOrScope: null } },
+    { ...compatibleCheck, preview: { categoryOrScope: 7, codeToMeaning: {} } },
+    { ...compatibleCheck, digests: { ...digests, targetBindingDigest: undefined } },
+    { verdict: "Contradicted" },
+    { verdict: "Contradicted", reason: "", failedCheck: "label_agreement", checks: [] },
+    { verdict: "Contradicted", reason: "label_mismatch", checks: [] },
+    { verdict: "Inconclusive", reason: "verification_error", failedCheck: "" },
+    // R3: nested records are complete.
+    { ...compatibleCheck, preview: { codeToMeaning: { A: "Active" } } },
+    { ...compatibleCheck, checks: [{}] },
+    { ...compatibleCheck, checks: [{ name: "n", outcome: "passed", reason: "passed" }] },
+    { ...compatibleCheck, checks: [{ name: " ", outcome: "passed", reason: "passed", truncated: false }] },
+    { ...compatibleCheck, checks: [{ name: "n", outcome: "", reason: "passed", truncated: false }] },
+    { ...compatibleCheck, checks: [{ name: "n", outcome: "passed", reason: "", truncated: false }] },
+    { ...compatibleCheck, warnings: [null] },
+    { ...compatibleCheck, warnings: [{}] },
+    { ...compatibleCheck, warnings: [{ code: "c", alternateLabelColumns: [null] }] },
+    { ...compatibleCheck, warnings: [{ code: "c", competingScopeCount: -1 }] },
+    { ...compatibleCheck, warnings: [{ code: "c", competingScopeCount: true }] },
+    { ...compatibleCheck, warnings: [{ code: "c", competingScopeCount: 1.5 }] },
+    { verdict: "Contradicted", reason: "label_mismatch", failedCheck: "x", checks: [{}] },
+    { verdict: "Contradicted", reason: "label_mismatch", failedCheck: "x", checks: [], target: { sourceSchema: "public" } },
+    { verdict: "Deferred", checks: [{}] },
+    // A present refusal target is complete, never null.
+    { verdict: "Contradicted", reason: "label_mismatch", failedCheck: "x", checks: [], target: null },
+    // Warning members, when present, are wire-real: a count of at least 1 and a
+    // non-null array.
+    { ...compatibleCheck, warnings: [{ code: "rival_scan_passing", competingScopeCount: 0 }] },
+    { ...compatibleCheck, warnings: [{ code: "rival_scan_passing", competingScopeCount: null }] },
+    { ...compatibleCheck, warnings: [{ code: "rival_scan_passing", alternateLabelColumns: null }] },
+    // Present optional metadata is a string.
+    { ...compatibleCheck, target: { ...decodeTarget, scopeColumn: 7 } },
+    { ...compatibleCheck, target: { ...decodeTarget, scopeColumn: null } },
+    { ...compatibleCheck, digests: { ...digests, lookupDataSha256: 7 } },
+    { ...compatibleCheck, digests: { ...digests, promotionRecordDigest: null } },
+  ])("rejects an incomplete check verdict (%j)", async (body) => {
+    await expect(check(body)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
+
+  it("keeps complete check and warning entries and a complete refusal target", async () => {
+    const entry = { name: "label_agreement", outcome: "passed", reason: "passed", truncated: true };
+    const warning = { code: "rival_scan_passing", alternateLabelColumns: ["name"], competingScopeCount: 1 };
+    const compatible = await check({ ...compatibleCheck, checks: [entry], warnings: [warning] });
+    if (!isAkumaCheckDataCompatible(compatible)) throw new Error("narrowing");
+    expect(compatible.checks).toEqual([entry]);
+    expect(compatible.warnings).toEqual([warning]);
+    const refused = await check({ verdict: "Contradicted", reason: "label_mismatch", failedCheck: "label_agreement", checks: [entry], target: decodeTarget });
+    if (!isAkumaCheckRefused(refused)) throw new Error("narrowing");
+    expect(refused.target).toEqual(decodeTarget);
+  });
+
+  it("narrows an unknown verdict to the never-confirmable branch", async () => {
+    const deferred: import("../index").AkumaCheckConfirmedDecodeResponse = await check({ verdict: "Deferred" });
+    expect(deferred).toEqual({ verdict: "Deferred", checks: [] });
+    expect(isAkumaCheckDataCompatible(deferred)).toBe(false);
+    expect(isAkumaCheckRefused(deferred)).toBe(false);
+    if (isAkumaCheckDataCompatible(deferred)) {
+      expect(deferred.verificationId).toBeDefined();
+    } else if (isAkumaCheckRefused(deferred)) {
+      expect(deferred.reason).toBeDefined();
+    } else {
+      const unknown: import("../index").AkumaCheckConfirmedDecodeUnknownResponse = deferred;
+      expect(unknown.verdict).toBe("Deferred");
+      expect(unknown.checks).toEqual([]);
+      // @ts-expect-error an unknown verdict carries no refusal reason.
+      expect(deferred.reason).toBeUndefined();
+    }
+    if (deferred.verdict === "DataCompatible") {
+      // @ts-expect-error a bare verdict comparison cannot rule out the unknown branch.
+      expect(deferred.verificationId).toBeDefined();
+    }
+  });
+
+  it("rejects an empty verificationId before any request", async () => {
+    const request = vi.fn();
+    const client = new AkumaClient({ request } as unknown as HttpClient);
+    for (const verificationId of ["", "  "]) {
+      await expect(
+        client.confirmConfirmedDecode("s1", { verificationId, expectedActiveVersion: 0, idempotencyKey: "k" }),
+      ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    }
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("preserves an empty list and rejects incomplete list bodies", async () => {
+    const list = (body: unknown) =>
+      new AkumaClient({ get: vi.fn().mockResolvedValue(body) } as unknown as HttpClient).listConfirmedDecodes("s1");
+    expect(await list({ active: [], drifted: [] })).toEqual({ active: [], drifted: [] });
+    const activeEntry = {
+      id: "d1",
+      version: 1,
+      confirmedAt: "2026-12-01T00:00:00Z",
+      target: decodeTarget,
+      selection: { categoryOrScope: null, codeToMeaning: {} },
+      digests,
+    };
+    for (const body of [
+      {},
+      { active: [] },
+      { drifted: [] },
+      { active: null, drifted: [] },
+      { active: [{ id: "d1" }], drifted: [] },
+      { active: [{ ...activeEntry, version: 0 }], drifted: [] },
+      { active: [{ ...activeEntry, digests: {} }], drifted: [] },
+      { active: [{ ...activeEntry, selection: { codeToMeaning: {} } }], drifted: [] },
+      { active: [], drifted: [{}] },
+      { active: [{ ...activeEntry, digests: { ...digests, lookupDataSha256: 7 } }], drifted: [] },
+      { active: [{ ...activeEntry, target: { ...decodeTarget, scopeColumn: 7 } }], drifted: [] },
+    ]) {
+      await expect(list(body)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    }
+  });
+
+  it.each([
+    {},
+    { confirmedDecode: {} },
+    { confirmedDecode: { ...summary(false).confirmedDecode, id: "" } },
+    { confirmedDecode: { ...summary(false).confirmedDecode, version: 0 } },
+    { confirmedDecode: { ...summary(false).confirmedDecode, supersededVersion: 0 } },
+    { confirmedDecode: { ...summary(false).confirmedDecode, replayed: "no" } },
+    { confirmedDecode: { ...summary(false).confirmedDecode, target: { sourceSchema: "public" } } },
+    { confirmedDecode: { ...summary(false).confirmedDecode, digests: { evidenceDigest: "e" } } },
+    // R3: replayed and supersededVersion are required wire keys.
+    { confirmedDecode: without(summary(false).confirmedDecode, "replayed") },
+    { confirmedDecode: without(summary(false).confirmedDecode, "supersededVersion") },
+    { confirmedDecode: { ...summary(false).confirmedDecode, replayed: null } },
+    { confirmedDecode: { ...summary(false).confirmedDecode, supersededVersion: true } },
+    { confirmedDecode: { ...summary(false).confirmedDecode, supersededVersion: 1.5 } },
+    // Present optional metadata is a string.
+    { confirmedDecode: { ...summary(false).confirmedDecode, endedAt: 1764633600 } },
+    { confirmedDecode: { ...summary(false).confirmedDecode, endReason: null } },
+    { confirmedDecode: { ...summary(false).confirmedDecode, digests: { ...digests, promotionRecordDigest: 7 } } },
+  ])("rejects an incomplete confirm or revoke body (%j)", async (body) => {
+    const client = new AkumaClient({
+      request: vi.fn().mockResolvedValue(body),
+      post: vi.fn().mockResolvedValue(body),
+    } as unknown as HttpClient);
+    await expect(
+      client.confirmConfirmedDecode("s1", { verificationId: "v", expectedActiveVersion: 0, idempotencyKey: "k" }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    await expect(client.revokeConfirmedDecode("s1", "d1", { expectedActiveVersion: 1 })).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+    });
+  });
+
+  it("preserves supersededVersion null and a superseded version on mutation bodies", async () => {
+    const superseding = { confirmedDecode: { ...summary(true).confirmedDecode, version: 2, supersededVersion: 1 } };
+    const client = new AkumaClient({
+      request: vi.fn().mockResolvedValueOnce(summary(false)).mockResolvedValueOnce(superseding),
+    } as unknown as HttpClient);
+    const request = { verificationId: "v", expectedActiveVersion: 1, idempotencyKey: "k" };
+    const first = await client.confirmConfirmedDecode("s1", request);
+    expect(first.confirmedDecode.supersededVersion).toBeNull();
+    expect(first.confirmedDecode.replayed).toBe(false);
+    const second = await client.confirmConfirmedDecode("s1", request);
+    expect(second.confirmedDecode.supersededVersion).toBe(1);
+    expect(second.confirmedDecode.replayed).toBe(true);
+    const ended = { confirmedDecode: { ...summary(false).confirmedDecode, endedAt: "2026-12-02T00:00:00Z", endReason: "revoked" } };
+    const revoked = await new AkumaClient({ post: vi.fn().mockResolvedValue(ended) } as unknown as HttpClient).revokeConfirmedDecode(
+      "s1",
+      "d1",
+      { expectedActiveVersion: 1 },
+    );
+    expect(revoked.confirmedDecode.endedAt).toBe("2026-12-02T00:00:00Z");
+    expect(revoked.confirmedDecode.endReason).toBe("revoked");
+  });
 });

@@ -4,48 +4,72 @@ Official TypeScript/JavaScript SDK for [Kaizen AI Systems](https://www.kaizenais
 
 ## Installation
 
+`@kaizen/sdk` is not yet published to npm, so `npm install @kaizen/sdk` does not
+work today. Build it from source instead, from a checkout of the public
+[`kaizen-ai-systems/sdk-typescript`](https://github.com/kaizen-ai-systems/sdk-typescript)
+repository, then install that local directory into your project (Node.js 18+):
+
 ```bash
-npm install @kaizen/sdk
+git clone https://github.com/kaizen-ai-systems/sdk-typescript.git
+cd sdk-typescript
+npm install
+npm run build          # writes dist/ (CommonJS, ESM and type declarations)
+
+cd /path/to/your-app
+npm install /path/to/sdk-typescript
 ```
+
+Rebuild with `npm run build` after pulling SDK changes. The package is imported
+as `@kaizen/sdk`.
 
 ## Quick Start
 
 ```typescript
-import { akuma, enzan, sozo, setApiKey } from "@kaizen/sdk";
+import { createClient } from "@kaizen/sdk";
 
-setApiKey("your-api-key");
+const kaizen = createClient({ apiKey: process.env.KAIZEN_API_KEY! });
 
 // Akuma: Natural Language → SQL
-const { sql, rows } = await akuma.query({
+const { sql, rows } = await kaizen.akuma.query({
   dialect: "postgres",
   prompt: "Top 10 customers by MRR last month",
   mode: "sql-and-results",
+  sourceId: process.env.KAIZEN_SOURCE_ID!, // a connected data source
   guardrails: { readOnly: true }
 });
 
-// Enzan: GPU Cost Summary
-const summary = await enzan.summary({
+// Enzan: cost summary
+const summary = await kaizen.enzan.summary({
   window: "24h",
   groupBy: ["project", "model"]
 });
 
 // Sōzō: Synthetic Data
-const data = await sozo.generate({
+const data = await kaizen.sozo.generate({
   schemaName: "saas_customers_v1",
-  records: 10000
+  records: 1000,
+  seed: 42
 });
 ```
+
+The package also exports `akuma`, `enzan` and `sozo` bound to a default client
+with no API key; call `setApiKey(...)` (and optionally `setBaseUrl(...)`) before
+using them. The TypeScript SDK does not read `KAIZEN_API_KEY` by itself. The
+examples below use `kaizen` from `createClient`.
 
 ## Akuma (NL→SQL)
 
 Persisted source APIs (`setSchema`, `listSources`, `createSource`, `syncSource`, `deleteSource`) require a dashboard-created DB-backed API key. Demo keys remain schema-less.
 
 ```typescript
+const akuma = kaizen.akuma;
+
 // Generate SQL from natural language
 const { sql, rows, explanation } = await akuma.query({
   dialect: "postgres",  // postgres, mysql, snowflake, bigquery
   prompt: "Show revenue by month for 2024",
   mode: "sql-and-results",  // sql-only, sql-and-results, explain
+  sourceId: "src_123",  // sql-and-results executes on a connected source
   guardrails: {
     readOnly: true,
     allowTables: ["orders", "customers"],
@@ -55,7 +79,8 @@ const { sql, rows, explanation } = await akuma.query({
 });
 
 // Explain a SQL query
-const { explanation } = await akuma.explain("SELECT * FROM users WHERE active = true");
+const explained = await akuma.explain("SELECT * FROM users WHERE active = true");
+console.log(explained.explanation);
 
 // Set schema context (optional but recommended for accuracy)
 await akuma.setSchema({
@@ -84,21 +109,133 @@ await akuma.query({
 });
 
 // Manage persisted sources (Postgres/MySQL live sync)
-await akuma.createSource({
+const created = await akuma.createSource({
   name: "Warehouse",
   dialect: "postgres",
   targetSchemas: ["public"],
   connectionString: process.env.WAREHOUSE_URL!,
 });
+const createdSourceId = created.sourceId; // create always returns the new source's id
+if (!createdSourceId) throw new Error("createSource returned no sourceId");
 
 const { sources } = await akuma.listSources();
-await akuma.syncSource(sources[0].id);
-await akuma.deleteSource(sources[0].id);
+for (const source of sources) console.log(source.id, source.name, source.status);
+await akuma.syncSource(createdSourceId);
+
+// Delete only the source you created, by its returned id. Deleting a source
+// also removes its confirmed meanings, so never delete by list position.
+await akuma.deleteSource(createdSourceId);
 ```
+
+`query` calls the legacy `POST /v1/akuma/query` endpoint. Use
+`queryInteractive` (`POST /v1/akuma/queries/interactive`) for clarifications,
+provenance and Kai confirmed meanings, and branch on `status`: `completed`,
+`needs_clarification` (answer with `consumeClarification`), `rejected`, or
+`abstained`. Treat any other status as not completed.
+
+### Kai v1: confirmed meanings (PostgreSQL)
+
+Kai lets a source owner confirm what a coded column means by naming the lookup
+table that decodes it. The routes are off unless the Kaizen API has confirmed
+meanings enabled (otherwise they return 404) and require a dashboard-created
+DB-backed API key. v1 covers PostgreSQL sources with full admission and at most
+100 tables. A lookup may hold at most 24 in-scope lookup rows: every row of the
+lookup table in the checked scope counts (the whole table when no scope is
+given), including rows with a null code or label.
+
+```typescript
+import { randomUUID } from "node:crypto";
+import { isAkumaCheckDataCompatible, isAkumaCheckRefused } from "@kaizen/sdk";
+
+const sourceId = "your-source-uuid";
+
+// 1. Check the decode against live data (read-only; nothing is confirmed yet).
+const check = await akuma.checkConfirmedDecode(sourceId, {
+  sourceSchema: "public", sourceTable: "orders", sourceColumn: "status_code",
+  lookupSchema: "public", lookupTable: "order_statuses",
+  codeColumn: "code", labelColumn: "label",
+});
+
+if (isAkumaCheckDataCompatible(check)) {
+  // 2. Show the source owner the preview AND every warning. DataCompatible is
+  //    not approval: warnings can report competing meanings for this column.
+  console.log(check.preview.codeToMeaning);
+  for (const warning of check.warnings) {
+    console.log(warning.code, warning.alternateLabelColumns, warning.competingScopeCount);
+  }
+
+  // 3. Confirm only on the owner's explicit sign-off after that review, within
+  //    15 minutes of the Check.
+  const ownerApproved: boolean = false; // set from the owner's decision, never from the verdict
+  if (ownerApproved) {
+    // Generate ONE key for this approved confirmation, before the first
+    // attempt. Every retry resends this same key with the identical request;
+    // a new confirmation gets a fresh key.
+    const idempotencyKey = randomUUID();
+    const { confirmedDecode } = await akuma.confirmConfirmedDecode(sourceId, {
+      verificationId: check.verificationId,
+      expectedActiveVersion: check.expectedActiveVersion,
+      idempotencyKey,
+    });
+    console.log(confirmedDecode.id, confirmedDecode.version);
+  }
+} else if (isAkumaCheckRefused(check)) {
+  console.log(check.verdict, check.reason, check.failedCheck); // nothing was staged
+}
+
+// 4. Interactive sql-and-results answers can now use confirmed meanings.
+const answer = await akuma.queryInteractive({
+  dialect: "postgres", prompt: "Orders by status last month",
+  mode: "sql-and-results", sourceId,
+});
+if (answer.status === "completed") console.log(answer.result?.rows, answer.confirmedSemantics);
+if (answer.status === "abstained") console.log("No answer:", answer.driftedSemantics);
+
+// List the source's active and drifted confirmed meanings.
+const { active, drifted } = await akuma.listConfirmedDecodes(sourceId);
+for (const decode of active) console.log(decode.id, decode.version, decode.target.sourceColumn);
+for (const drift of drifted) console.log(drift.id, drift.reason);
+```
+
+`DataCompatible` means the lookup table fits the live data; it does not mean
+the meaning is the right one. Its `warnings` can name other label columns that
+also decode the column and count competing scopes (`rival_scan_passing`), or
+report that the competing-meaning scan did not finish (`rival_scan_incomplete`,
+`rival_scan_policy_skipped`). Show the owner the preview and every warning, and
+call `confirmConfirmedDecode` only on their explicit approval.
+
+Generate one `idempotencyKey` per approved confirmation, before the first
+attempt. Reuse the same key and an identical request body on every retry of
+that confirmation (a same-key, same-body replay returns the original
+confirmation with `replayed` set); generate a fresh key for each new
+confirmation.
+
+To revoke, target one decode the owner selected. Revocation ends that version
+and scrubs its stored values; to use the meaning again, run Check and Confirm
+again.
+
+```typescript
+const decodeIdToRevoke = "decode-id-the-owner-selected";
+
+const listing = await akuma.listConfirmedDecodes(sourceId);
+const selected = listing.active.find((decode) => decode.id === decodeIdToRevoke);
+if (selected) {
+  await akuma.revokeConfirmedDecode(sourceId, selected.id, {
+    expectedActiveVersion: selected.version,
+  });
+}
+```
+
+Narrow Check results with `isAkumaCheckDataCompatible` / `isAkumaCheckRefused`:
+an unknown future verdict is returned but never confirmable. Route errors throw
+`KaizenError`; read the server's `code` from `error.data` (for example
+`verification_expired` or `version_conflict`), not from the error's own `code`.
 
 ## Enzan (GPU Cost)
 
 ```typescript
+const enzan = kaizen.enzan;
+
 // Get cost summary
 const summary = await enzan.summary({
   window: "24h",  // 1h, 24h, 7d, 30d
@@ -141,9 +278,34 @@ await enzan.createAlert({
 });
 ```
 
+### Live GPU offer search
+
+`searchPricing` calls `POST /v1/enzan/pricing/search` and returns active live
+GPU offers ranked deterministically by the server. Rates and cluster sizes are
+per buyable instance; a `gpuType` ending in `-<count>x` is GPUs per instance.
+
+```typescript
+const search = await enzan.searchPricing({
+  gpuTypes: ["h100"],        // a family matches every h100 shape
+  minClusterSize: 2,         // buyable instances, not GPUs
+  maxHourlyRate: 40,         // USD per instance-hour
+  rankingMode: "cheapest",   // cheapest | cheapest_under_anchor | best_training_fit | best_alternative
+  limit: 10,                 // 1-100; omitted means 20
+});
+console.log(search.freshness, search.sourceMix);
+for (const offer of search.results) {
+  console.log(offer.provider, offer.gpuType, offer.hourlyRateUSD, offer.freshness, offer.reasons);
+}
+```
+
+`cheapest_under_anchor` requires `anchorRateUSD`, and `best_training_fit`
+returns only training-ready offers.
+
 ## Sōzō (Synthetic Data)
 
 ```typescript
+const sozo = kaizen.sozo;
+
 // Generate with predefined schema
 const data = await sozo.generate({
   schemaName: "saas_customers_v1",
@@ -151,22 +313,23 @@ const data = await sozo.generate({
 });
 
 // Generate with custom schema
-const data = await sozo.generate({
+const custom = await sozo.generate({
   schema: {
     user_id: "uuid4",
     email: "email",
+    company: "company",
     plan: "choice:free,pro,enterprise",
     mrr: "float:0-500",
     churned: "boolean:0.15"
   },
   records: 5000,
   correlations: { "plan:mrr": "positive" },
-  seed: 42
+  seed: 42 // reproducible; seed: 0 is also an explicit seed
 });
 
 // Export formats
-const csv = sozo.toCSV(data);
-const jsonl = sozo.toJSONL(data);
+const csv = sozo.toCSV(custom);
+const jsonl = sozo.toJSONL(custom);
 
 // List schemas
 const schemas = await sozo.listSchemas();
@@ -182,6 +345,15 @@ const schemas = await sozo.listSchemas();
 
 Call `sozo.listSchemas()` to read the full column definitions at runtime.
 
+### Seeds
+
+Pass `seed` to make a generation reproducible: the same seed, schema, records
+and correlations return the same columns and rows. An explicit `seed: 0` is a
+seed like any other. When `seed` is omitted, the server draws a fresh
+`crypto/rand` seed on each request, so unseeded output is not reproducible.
+Datetime values are relative to the request time, so a seeded datetime repeats
+as the same offset into its window, not the same instant.
+
 ### Schema DSL
 
 | Type | Example | Description |
@@ -189,11 +361,16 @@ Call `sozo.listSchemas()` to read the full column definitions at runtime.
 | `uuid4` | `"uuid4"` | UUID v4 |
 | `email` | `"email"` | Random email |
 | `name` | `"name"` | Person name |
-| `choice` | `"choice:a,b,c"` | Random choice |
+| `company` | `"company"` | Company name |
+| `choice` | `"choice:a,b,c"` or `"choice:a,b,c:0.5,0.3,0.2"` | Random choice, optionally weighted (one weight per value) |
 | `float` | `"float:0-500"` | Float range |
-| `int` | `"int:1-100"` | Integer range |
-| `boolean` | `"boolean:0.18"` | With probability |
-| `datetime` | `"datetime:past-2y"` | Datetime range |
+| `int` | `"int:1-100"`, `"int:-10--1"` | Integer range (signed 64-bit bounds) |
+| `boolean` | `"boolean:0.18"` | `true` with the given probability |
+| `datetime` | `"datetime:past-2y"` | Within the past `N` days (`d`), 30-day months (`m`) or 365-day years (`y`) |
+| `string` | `"string:10"` | Random string of length 0–4,096 |
+
+The server enforces request limits (1–100,000 records, at most 256 columns and
+64 correlations); invalid specs return HTTP 400. See `/docs` for the full list.
 
 ## Configuration
 
@@ -213,7 +390,7 @@ const client = createClient({
 import { KaizenError, KaizenAuthError, KaizenRateLimitError } from "@kaizen/sdk";
 
 try {
-  await akuma.query({ ... });
+  await kaizen.akuma.query({ dialect: "postgres", prompt: "Top 10 customers by MRR" });
 } catch (e) {
   if (e instanceof KaizenAuthError) console.error("Invalid API key");
   if (e instanceof KaizenRateLimitError) console.error("Rate limited");
