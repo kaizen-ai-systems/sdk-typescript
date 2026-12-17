@@ -217,7 +217,7 @@ describe("HttpClient", () => {
       "https://example.com/x",
       expect.objectContaining({
         headers: expect.objectContaining({
-          "User-Agent": "kaizen-typescript/1.0.0",
+          "User-Agent": "kaizen-typescript/0.25.0",
         }),
       }),
     );

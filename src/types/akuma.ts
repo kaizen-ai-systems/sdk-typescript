@@ -8,7 +8,8 @@ export type AkumaSourceStatus = "syncing" | "active" | "error" | "schema_too_lar
 
 export interface Guardrails {
   readOnly?: boolean;
-  /** Canonical physical names in all modes; empty disables this check.
+  /** Canonical physical names in all modes. An empty list disables this check
+   * except on sample sources, which retain their two-table limit.
    * Nonempty requires postgres/mysql extraction; unsupported SQL fails closed.
    * Qualification is exact; unquoted Postgres entries fold, quoted entries are
    * byte-exact, and MySQL is case-sensitive. See https://www.kaizenaisystems.com/docs for limits. */
@@ -110,7 +111,72 @@ export interface AkumaProvenance {
   warnings: AkumaProvenanceWarning[];
 }
 
+export interface AkumaTenantPolicyInput {
+  mode: "column_scope" | "schema_per_tenant";
+  tenantColumn?: string | null;
+  tenantValueType?: "text" | "uuid" | "int64" | null;
+  rlsSessionSetting?: string | null;
+  allowedTables?: string[];
+  sharedReferenceTables?: string[];
+  tenantSchemaPrefix?: string | null;
+  sharedReferenceSchemas?: string[];
+}
+
+export interface AkumaSourceTenantPolicy extends Required<AkumaTenantPolicyInput> {
+  sourceId: string;
+  policyRevision: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AkumaTenantTokenRequest = (
+  | { tenantValue: string; tenantSchema?: never }
+  | { tenantSchema: string; tenantValue?: never }
+) & { ttlSeconds?: number };
+
+export interface AkumaTenantTokenResponse {
+  sourceId: string;
+  mode: AkumaTenantPolicyInput["mode"];
+  token: string;
+  expiresAt: string;
+  policyRevision: number;
+}
+
+export interface AkumaListUnansweredQuestionsRequest {
+  window?: "24h" | "7d" | "30d";
+  scope?: "all" | "scoped" | "unscoped";
+  limit?: number;
+}
+
+export interface AkumaUnansweredQuestion {
+  promptSha256: string;
+  count: number;
+  distinctTenantCount: number;
+  reason: string;
+  scoped: boolean;
+  lastSeenAt: string;
+  samplePrompt: string | null;
+}
+
+export interface AkumaUnansweredQuestionsResponse {
+  sourceId: string;
+  window: "24h" | "7d" | "30d";
+  totalUnanswered: number;
+  questions: AkumaUnansweredQuestion[];
+}
+
+export interface AkumaTenantScopeReceipt {
+  mode: "column_ast" | "column_ast_and_rls" | "schema_per_tenant";
+  verified: true;
+  scopedTables: number;
+  sharedReferenceTables: number;
+  rlsArmed: boolean;
+  checker: "sql_parser_pg" | "sql_parser_pg+db_txn";
+}
+
 export interface AkumaInteractiveQueryResponse {
+  tenantScope?: AkumaTenantScopeReceipt;
+  code?: string;
   metric?: AkumaMetric;
   status: AkumaInteractiveQueryStatus;
   /** On abstained, absent except for an oversized clarification replay's
@@ -178,6 +244,7 @@ export interface AkumaSource {
   name: string;
   dialect: SQLDialect;
   isManual: boolean;
+  isSample?: boolean;
   targetSchemas: string[];
   status: AkumaSourceStatus;
   lastError?: string;
@@ -198,12 +265,14 @@ export interface AkumaCreateSourceRequest {
 
 export interface AkumaSourcesResponse {
   sources: AkumaSource[];
+  sampleAvailable?: boolean;
 }
 
 export interface AkumaSourceMutationResponse {
   status: string;
   sourceId?: string;
   source?: AkumaSource;
+  alreadyExisted?: boolean;
   tables?: number;
 }
 
@@ -259,12 +328,12 @@ export interface AkumaConfirmedSemantic {
   sourceSchema: string;
   sourceTable: string;
   sourceColumn: string;
-  proofKind: "proven_join" | "proven_literal" | "proven_both" | (string & {});
+  proofKind: "proven_join" | "proven_literal" | "proven_both" | "proven_inline_case" | "proven_inline_case_and_literal" | (string & {});
   confirmedBy: string;
   confirmedAt: string;
   promotionRecordDigest: string;
 }
-export interface AkumaConfirmedDecodeColumn { sourceSchema: string; sourceTable: string; sourceColumn: string }
+export interface AkumaConfirmedDecodeColumn { kind?: "lookup_table" | "inline_dictionary"; sourceSchema: string; sourceTable: string; sourceColumn: string }
 /** A confirmed decode that was not used, with a fixed value-free reason. `version`
  * and `target` are present only once the stored row authenticated them. */
 export interface AkumaConfirmedDecodeDrift {
@@ -273,11 +342,12 @@ export interface AkumaConfirmedDecodeDrift {
   target?: AkumaConfirmedDecodeColumn;
   reason: string;
 }
+/** Lookup targets require the four lookup identifiers. Inline targets omit them. */
 export interface AkumaConfirmedDecodeTarget extends AkumaConfirmedDecodeColumn {
-  lookupSchema: string;
-  lookupTable: string;
-  codeColumn: string;
-  labelColumn: string;
+  lookupSchema?: string;
+  lookupTable?: string;
+  codeColumn?: string;
+  labelColumn?: string;
   /** Omitted for a scopeless lookup. */
   scopeColumn?: string;
 }
@@ -298,18 +368,47 @@ export interface AkumaConfirmedDecodeCheck {
   reason: string;
   truncated: boolean;
 }
-/** An advisory, value-free Check warning; `competingScopeCount`, when present, is at least 1. */
-export interface AkumaConfirmedDecodeWarning { code: string; alternateLabelColumns?: string[]; competingScopeCount?: number }
-export interface AkumaCheckConfirmedDecodeRequest {
-  sourceSchema: string;
-  sourceTable: string;
-  sourceColumn: string;
+/** Advisory Check warning. Present counts are positive integers. */
+export interface AkumaConfirmedDecodeWarning {
+  code: string;
+  alternateLabelColumns?: string[];
+  competingScopeCount?: number;
+  unusedDeclaredCodeCount?: number;
+}
+type SuggestionColumn = Pick<AkumaConfirmedDecodeColumn, "sourceSchema" | "sourceTable" | "sourceColumn">;
+
+/** Omit all source identifiers for catalog discovery, or supply all three for codes. */
+export type AkumaSuggestConfirmedDecodesRequest = { guardrails?: Guardrails } & (
+  | { sourceSchema?: never; sourceTable?: never; sourceColumn?: never }
+  | SuggestionColumn
+);
+
+export interface AkumaSuggestedLookupCandidate extends SuggestionColumn {
   lookupSchema: string;
   lookupTable: string;
   codeColumn: string;
   labelColumn: string;
   scopeColumn?: string;
+  reason: "foreign_key" | "name_match";
+  alreadyConfirmed: boolean;
+}
+
+export interface AkumaSuggestedInlineCandidate extends SuggestionColumn {
+  sourceType: string;
+  /** Zero when statistics are unavailable. */
+  estimatedDistinct: number;
+  alreadyConfirmed: boolean;
+}
+
+export type AkumaSuggestConfirmedDecodesResponse =
+  | { mode: "discover"; lookupCandidates: AkumaSuggestedLookupCandidate[]; inlineCandidates: AkumaSuggestedInlineCandidate[] }
+  | (SuggestionColumn & { mode: "codes"; status: "ok"; sourceType: string; codes: string[]; alreadyConfirmed: boolean })
+  | { mode: "codes"; status: "refused"; refusalReason: string; codes: [] };
+
+/** Use either lookup fields or an inline dictionary. The client validates the binding before sending. */
+export interface AkumaCheckConfirmedDecodeRequest extends AkumaConfirmedDecodeTarget {
   categoryOrScope?: string | null;
+  codeToMeaning?: Record<string, string>;
   guardrails?: Guardrails;
 }
 export interface AkumaCheckConfirmedDecodeCompatibleResponse {
@@ -374,3 +473,149 @@ export interface AkumaActiveConfirmedDecode {
 export interface AkumaListConfirmedDecodesResponse { active: AkumaActiveConfirmedDecode[]; drifted: AkumaConfirmedDecodeDrift[] }
 /** Present in transport error.data; never copied to the transport error's code. */
 export interface AkumaConfirmedDecodeCodeError { error: string; code: string; request_id: string }
+
+export interface AkumaCurationInput {
+  entityKind: "table" | "column";
+  entityName: string;
+  displayName?: string;
+  excludedFromOnboarding?: boolean;
+  excludedFromQueries?: boolean;
+}
+
+export interface AkumaCurationRule {
+  id: string;
+  entityKind: "table" | "column";
+  entityName: string;
+  displayName: string;
+  excludedFromOnboarding: boolean;
+  excludedFromQueries: boolean;
+}
+
+export interface AkumaCurationResponse {
+  sourceId: string;
+  rules: AkumaCurationRule[];
+}
+
+export interface AkumaCreateSavedQueryRequest {
+  name: string;
+  sql: string;
+  description?: string;
+  prompt?: string;
+  favorite?: boolean;
+}
+
+export interface AkumaUpdateSavedQueryRequest {
+  name?: string;
+  sql?: string;
+  description?: string;
+  favorite?: boolean;
+}
+
+export interface AkumaVerifySavedQueryRequest {
+  expectedSqlDigest?: string;
+}
+
+export interface AkumaRunSavedQueryRequest {
+  expectedSqlDigest?: string;
+  requireVerified?: boolean;
+  maxRows?: number;
+}
+
+export interface AkumaSavedQuery {
+  id: string;
+  sourceId: string;
+  name: string;
+  description: string;
+  prompt: string;
+  sql: string;
+  sqlDigest: string;
+  dialect: "postgres" | "mysql";
+  favorite: boolean;
+  verificationStatus: "unverified" | "verified" | "needs_reverify";
+  verifiedBy: string;
+  verifiedAt: string | null;
+  verifiedSchemaRevision: number | null;
+  verifiedConnectionGeneration: number | null;
+  invalidatedReason: string;
+  invalidatedAt: string | null;
+  lastRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AkumaSavedQueriesResponse {
+  sourceId: string;
+  queries: AkumaSavedQuery[];
+}
+
+export interface AkumaSavedQueryRun extends AkumaSavedQuery {
+  rows: Record<string, unknown>[];
+  truncated: boolean;
+}
+
+export interface AkumaCreateAlertRequest {
+  name: string;
+  targetType: "verified_query" | "metric_definition";
+  endpointId: string;
+  schedule: "hourly" | "daily" | "weekly";
+  conditionType: "threshold_gt" | "threshold_gte" | "threshold_lt" | "threshold_lte" | "pct_change_gt" | "pct_change_lt" | "row_count_gt" | "row_count_eq_zero";
+  savedQueryId?: string;
+  metricDefinitionId?: string;
+  thresholdValue?: number;
+  valueColumn?: string;
+  cooldownMinutes?: number;
+}
+
+export interface AkumaUpdateAlertRequest {
+  status: "active" | "paused";
+}
+
+export interface AkumaEvaluateAlertRequest {
+  dryRun?: boolean;
+}
+
+export interface AkumaAlertRule {
+  id: string;
+  sourceId: string;
+  name: string;
+  targetType: "verified_query" | "metric_definition";
+  endpointId: string;
+  schedule: "hourly" | "daily" | "weekly";
+  conditionType: "threshold_gt" | "threshold_gte" | "threshold_lt" | "threshold_lte" | "pct_change_gt" | "pct_change_lt" | "row_count_gt" | "row_count_eq_zero";
+  cooldownMinutes: number;
+  status: "active" | "paused" | "paused_needs_reverify";
+  pauseReason: string | null;
+  nextRunAt: string;
+  lastEvaluatedAt: string | null;
+  lastTriggeredAt: string | null;
+  lastValue: number | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+  savedQueryId?: string;
+  metricDefinitionId?: string;
+  thresholdValue?: number;
+  valueColumn?: string;
+}
+
+export interface AkumaAlertsResponse {
+  sourceId: string;
+  alerts: AkumaAlertRule[];
+}
+
+export interface AkumaAlertEvent {
+  id: string;
+  ruleId: string;
+  status: "evaluated" | "triggered" | "cooldown" | "paused_needs_reverify" | "failed" | "dry_run";
+  value: number | null;
+  matched: boolean;
+  reason: string | null;
+  createdAt: string;
+  deliveryStatus: "pending" | "delivering" | "delivered" | "failed" | "dead_letter" | null;
+  attempts: number;
+  lastResponseCode: number | null;
+}
+
+export interface AkumaAlertEventsResponse {
+  events: AkumaAlertEvent[];
+}

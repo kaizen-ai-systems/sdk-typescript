@@ -1,4 +1,4 @@
-import { createClient } from "@kaizen/sdk";
+import { createClient } from "@kaizen-ai-systems/sdk";
 
 const client = createClient({ apiKey: process.env.KAIZEN_API_KEY || "" });
 

@@ -1,6 +1,6 @@
 {
-  "name": "@kaizen/sdk",
-  "version": "1.0.0",
+  "name": "@kaizen-ai-systems/sdk",
+  "version": "0.25.0",
   "description": "Official TypeScript SDK for Kaizen AI Systems - Akuma, Enzan, Sōzō",
   "main": "dist/index.js",
   "module": "dist/index.mjs",
@@ -14,8 +14,12 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsup src/index.ts --format cjs,esm --dts",
     "dev": "tsup src/index.ts --format cjs,esm --dts --watch",

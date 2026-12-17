@@ -1,18 +1,22 @@
-# @kaizen/sdk
+# @kaizen-ai-systems/sdk
 
 Official TypeScript/JavaScript SDK for [Kaizen AI Systems](https://www.kaizenaisystems.com).
 
 ## Installation
 
-`@kaizen/sdk` is not yet published to npm, so `npm install @kaizen/sdk` does not
+`@kaizen-ai-systems/sdk` is not yet published to npm, so `npm install @kaizen-ai-systems/sdk` does not
 work today. Build it from source instead, from a checkout of the public
 [`kaizen-ai-systems/sdk-typescript`](https://github.com/kaizen-ai-systems/sdk-typescript)
-repository, then install that local directory into your project (Node.js 18+):
+repository, then install that local directory into your project.
+
+The built SDK runs on Node.js 18 or later. Building and testing from source
+requires Node.js 20.19+ on the 20.x line or Node.js 22.12+ (recommended),
+as specified by Vite in `package-lock.json`.
 
 ```bash
 git clone https://github.com/kaizen-ai-systems/sdk-typescript.git
 cd sdk-typescript
-npm install
+npm ci --ignore-scripts
 npm run build          # writes dist/ (CommonJS, ESM and type declarations)
 
 cd /path/to/your-app
@@ -20,12 +24,12 @@ npm install /path/to/sdk-typescript
 ```
 
 Rebuild with `npm run build` after pulling SDK changes. The package is imported
-as `@kaizen/sdk`.
+as `@kaizen-ai-systems/sdk`.
 
 ## Quick Start
 
 ```typescript
-import { createClient } from "@kaizen/sdk";
+import { createClient } from "@kaizen-ai-systems/sdk";
 
 const kaizen = createClient({ apiKey: process.env.KAIZEN_API_KEY! });
 
@@ -133,19 +137,47 @@ provenance and Kai confirmed meanings, and branch on `status`: `completed`,
 `needs_clarification` (answer with `consumeClarification`), `rejected`, or
 `abstained`. Treat any other status as not completed.
 
-### Kai v1: confirmed meanings (PostgreSQL)
+### Tenant scoping (PostgreSQL only) and unanswered questions
 
-Kai lets a source owner confirm what a coded column means by naming the lookup
-table that decodes it. The routes are off unless the Kaizen API has confirmed
+Use a database-backed owner key on your backend with tenant scoping enabled.
+This example assumes a connected source with a text `org_id` column. Set the
+policy once. Replacing or deleting it invalidates outstanding tokens. Mint a
+token for the authenticated organization when starting its session.
+
+```typescript
+const sourceId = "your-source-uuid";
+await akuma.upsertTenantPolicy(sourceId, {
+  mode: "column_scope", tenantColumn: "org_id", tenantValueType: "text",
+});
+
+const issued = await akuma.mintTenantToken(sourceId, { tenantValue: "org_a" });
+const report = await akuma.listUnansweredQuestions(sourceId, { scope: "scoped" });
+console.log(issued.expiresAt, report.totalUnanswered);
+```
+
+Use `getTenantPolicy` to read the policy and `deleteTenantPolicy` to remove it.
+Pass `issued.token` (a `kzt_v1.` token) as `KAIZEN_API_KEY` to the tenant's MCP
+process. It exposes only `akuma.query_interactive`. Completed queries can
+include a `tenantScope` receipt. Present no answer for `abstained`. The owner
+report withholds sample prompts for groups containing tenant events.
+
+### Kai v1: confirmed meanings (PostgreSQL and MySQL 8.0.17+)
+
+Kai lets a source owner confirm what a coded column means using a lookup table
+or an inline dictionary. The routes are off unless the Kaizen API has confirmed
 meanings enabled (otherwise they return 404) and require a dashboard-created
-DB-backed API key. v1 covers PostgreSQL sources with full admission and at most
-100 tables. A lookup may hold at most 24 in-scope lookup rows: every row of the
-lookup table in the checked scope counts (the whole table when no scope is
-given), including rows with a null code or label.
+DB-backed API key. Use a live PostgreSQL or MySQL 8.0.17+ source with full admission
+and at most 100 tables. For MySQL, use InnoDB base tables and supply database
+names in the schema fields in place of the example's `public`. A lookup can have up to 250 rows in the checked scope, including
+rows with a null code or label. Without a scope, the whole table counts.
+
+For an inline Check, set `kind` to `"inline_dictionary"` and supply `codeToMeaning`
+with 1–100 string pairs. Omit the lookup and scope fields. Every non-null
+source code must be covered. Review unused codes in the preview before confirming.
 
 ```typescript
 import { randomUUID } from "node:crypto";
-import { isAkumaCheckDataCompatible, isAkumaCheckRefused } from "@kaizen/sdk";
+import { isAkumaCheckDataCompatible, isAkumaCheckRefused } from "@kaizen-ai-systems/sdk";
 
 const sourceId = "your-source-uuid";
 
@@ -197,7 +229,7 @@ for (const decode of active) console.log(decode.id, decode.version, decode.targe
 for (const drift of drifted) console.log(drift.id, drift.reason);
 ```
 
-`DataCompatible` means the lookup table fits the live data; it does not mean
+`DataCompatible` means the mapping fits the live data; it does not mean
 the meaning is the right one. Its `warnings` can name other label columns that
 also decode the column and count competing scopes (`rival_scan_passing`), or
 report that the competing-meaning scan did not finish (`rival_scan_incomplete`,
@@ -375,7 +407,7 @@ The server enforces request limits (1–100,000 records, at most 256 columns and
 ## Configuration
 
 ```typescript
-import { createClient } from "@kaizen/sdk";
+import { createClient } from "@kaizen-ai-systems/sdk";
 
 const client = createClient({
   apiKey: "your-api-key",
@@ -387,7 +419,7 @@ const client = createClient({
 ## Error Handling
 
 ```typescript
-import { KaizenError, KaizenAuthError, KaizenRateLimitError } from "@kaizen/sdk";
+import { KaizenError, KaizenAuthError, KaizenRateLimitError } from "@kaizen-ai-systems/sdk";
 
 try {
   await kaizen.akuma.query({ dialect: "postgres", prompt: "Top 10 customers by MRR" });

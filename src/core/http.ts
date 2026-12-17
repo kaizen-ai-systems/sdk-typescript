@@ -31,6 +31,16 @@ export class HttpClient {
   }
 
   async request<T>(method: string, path: string, body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
+    return this.send(method, path, "json", body, extraHeaders) as Promise<T>;
+  }
+
+  async deleteNoContent(path: string): Promise<void> {
+    await this.send("DELETE", path, "no-content");
+  }
+
+  private async send(
+    method: string, path: string, responseType: "json" | "no-content", body?: unknown, extraHeaders?: Record<string, string>,
+  ): Promise<unknown> {
     const hasBody = body !== undefined;
     // Serialize the body BEFORE opening the network try. A circular/BigInt body
     // makes JSON.stringify throw a TypeError, which — if it happened inside the
@@ -63,9 +73,17 @@ export class HttpClient {
       });
       clearTimeout(timeoutId);
 
+      if (responseType === "no-content" && res.status < 400) {
+        const body = await res.arrayBuffer();
+        if (res.status !== 204 || body.byteLength !== 0) {
+          throw new KaizenError("Expected HTTP 204 with an empty body", res.status, "INVALID_RESPONSE",
+            res.headers.get("X-Request-ID") ?? undefined);
+        }
+        return;
+      }
       const data = await this.parseJsonBody(res);
       this.throwIfHttpError(res.status, data, res.headers);
-      return data as T;
+      return data;
     } catch (error) {
       clearTimeout(timeoutId);
       if (error instanceof KaizenError) {

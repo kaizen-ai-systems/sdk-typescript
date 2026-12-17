@@ -3,7 +3,7 @@ import { AkumaClient } from "../clients/akuma";
 import { isAkumaCheckDataCompatible, isAkumaCheckRefused } from "../index";
 import { KaizenError } from "../core/errors";
 import { HttpClient } from "../core/http";
-import type { AkumaSource, AkumaSourceAdmissionMode } from "../index";
+import type { AkumaCheckConfirmedDecodeRequest, AkumaConfirmedDecodeTarget, AkumaSource, AkumaSourceAdmissionMode } from "../index";
 
 /** Shallow copy of `value` with `key` removed (for "missing required key" cases). */
 const without = <T extends Record<string, unknown>>(value: T, key: keyof T & string): Record<string, unknown> => {
@@ -477,6 +477,24 @@ describe("AkumaClient", () => {
     expect(response.sources[1].tableCountVisible).toBeUndefined();
   });
 
+  it.each([false, true])("lists and opens Orders Sample (alreadyExisted=%s)", async (alreadyExisted) => {
+    const source = { id: "sample", isSample: true };
+    const http = {
+      get: vi.fn().mockResolvedValue({ sources: [source], sampleAvailable: true }),
+      post: vi.fn().mockResolvedValue({ sourceId: source.id, source, alreadyExisted }),
+    } as unknown as HttpClient;
+    const client = new AkumaClient(http);
+    const opened = await client.createSampleSource();
+    expect(http.post).toHaveBeenCalledWith("/v1/akuma/sources/sample", {});
+    expect(opened.alreadyExisted).toBe(alreadyExisted);
+    expect(opened.sourceId).toBe("sample");
+    expect(opened.source?.isSample).toBe(true);
+    const list = await client.listSources();
+    expect(http.get).toHaveBeenCalledWith("/v1/akuma/sources");
+    expect(list.sampleAvailable).toBe(true);
+    expect(list.sources[0].isSample).toBe(true);
+  });
+
   it("creates a live source", async () => {
     const http = {
       post: vi.fn().mockResolvedValue({ status: "syncing", sourceId: "src_123", source: {
@@ -834,6 +852,72 @@ describe("confirmed lookup decodes", () => {
     expect(result.rawResponse?.driftedSemantics).toBe(7);
   });
 
+  it("discovers candidates and requests screened codes for one source column", async () => {
+    const path = "/v1/akuma/sources/src%2F1%20x/confirmed-decodes/suggest";
+    const column = { sourceSchema: "public", sourceTable: "orders", sourceColumn: "status" };
+    const lookup: import("../index").AkumaSuggestedLookupCandidate = {
+      ...column, lookupSchema: "public", lookupTable: "statuses", codeColumn: "code",
+      labelColumn: "label", reason: "foreign_key", alreadyConfirmed: true,
+    };
+    const inline: import("../index").AkumaSuggestedInlineCandidate = {
+      ...column, sourceType: "text", estimatedDistinct: 0, alreadyConfirmed: false,
+    };
+    const discovery = { mode: "discover", lookupCandidates: [lookup], inlineCandidates: [inline] };
+    const ok = { ...column, mode: "codes", status: "ok", sourceType: "text", codes: ["A", "B"], alreadyConfirmed: false };
+    const refused = { mode: "codes", status: "refused", refusalReason: "policy_denied", codes: [] };
+    const post = vi.fn().mockResolvedValueOnce(discovery).mockResolvedValueOnce(ok).mockResolvedValueOnce(refused);
+    const client = new AkumaClient({ post } as unknown as HttpClient);
+    const request: import("../index").AkumaSuggestConfirmedDecodesRequest = column;
+    const result: import("../index").AkumaSuggestConfirmedDecodesResponse = await client.suggestConfirmedDecodes("src/1 x");
+    expect(result).toEqual(discovery);
+    expect(post).toHaveBeenLastCalledWith(path, {});
+    if (result.mode !== "discover") throw new Error("expected discovery");
+    expect(await client.suggestConfirmedDecodes("src/1 x", result.inlineCandidates[0])).toEqual(ok);
+    expect(post.mock.calls[1]).toStrictEqual([path, column]);
+    const guarded = { ...request, guardrails: { denyColumns: ["status"] } };
+    expect(await client.suggestConfirmedDecodes("src/1 x", guarded)).toEqual(refused);
+    expect(post).toHaveBeenLastCalledWith(path, guarded);
+    await expect(client.suggestConfirmedDecodes(" ")).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    // @ts-expect-error Partial requests from plain JavaScript also fail before transport.
+    await expect(client.suggestConfirmedDecodes("s", { sourceTable: "orders" })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    expect(post).toHaveBeenCalledTimes(3);
+    for (const bad of [{ ...refused, codes: ["private"] }, { ...ok, alreadyConfirmed: null }, discovery]) {
+      post.mockResolvedValueOnce(bad);
+      await expect(client.suggestConfirmedDecodes("s", column)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    }
+    post.mockResolvedValueOnce({ ...discovery, inlineCandidates: [without(inline as unknown as Record<string, unknown>, "estimatedDistinct")] });
+    await expect(client.suggestConfirmedDecodes("s")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
+
+  it("sends only supported guardrails when suggesting confirmed decodes", async () => {
+    const post = vi.fn().mockResolvedValue({ mode: "discover", lookupCandidates: [], inlineCandidates: [] });
+    const client = new AkumaClient({ post } as unknown as HttpClient);
+    const supported = {
+      readOnly: false, allowTables: ["orders"], denyTables: [], denyColumns: ["notes"], maxRows: 0, timeoutSecs: 5,
+    };
+    const guardrails = { ...supported, extra: "client-only" };
+    await client.suggestConfirmedDecodes("s", { guardrails });
+    expect(post).toHaveBeenCalledWith("/v1/akuma/sources/s/confirmed-decodes/suggest", { guardrails: supported });
+    expect(guardrails.extra).toBe("client-only");
+    // @ts-expect-error A malformed guardrails value must not become an empty policy.
+    await expect(client.suggestConfirmedDecodes("s", { guardrails: null })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it("validates suggested codes against the column sent even if the caller mutates the request", async () => {
+    const request = { sourceSchema: "public", sourceTable: "orders", sourceColumn: "status" };
+    const ok = { ...request, mode: "codes", status: "ok", sourceType: "text", codes: ["A"], alreadyConfirmed: false };
+    const post = vi.fn().mockResolvedValue(ok);
+    const client = new AkumaClient({ post } as unknown as HttpClient);
+    const original = client.suggestConfirmedDecodes("s", request);
+    request.sourceColumn = "tier";
+    await expect(original).resolves.toEqual(ok);
+
+    const mismatched = client.suggestConfirmedDecodes("s", request);
+    request.sourceColumn = "status";
+    await expect(mismatched).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
+
   it("drives check, confirm, revoke and list through the package entrypoint", async () => {
     const base = "/v1/akuma/sources/src%2F1%20x/confirmed-decodes";
     const compatible = {
@@ -1095,6 +1179,94 @@ describe("confirmed lookup decodes", () => {
     digests,
   };
 
+  it("allows extending both public interfaces and treats undefined request fields as omitted", async () => {
+    interface Saved extends AkumaCheckConfirmedDecodeRequest { id: string }
+    interface Bound extends AkumaConfirmedDecodeTarget { id: string }
+    const saved: Saved = { ...checkRequest, id: "s1", scopeColumn: undefined, kind: undefined };
+    const bound: Bound = { ...decodeTarget, id: "t1" };
+    const { id, ...request } = saved;
+    const post = vi.fn().mockResolvedValue(compatibleCheck);
+    const client = new AkumaClient({ post } as unknown as HttpClient);
+    expect((await client.checkConfirmedDecode(id, request)).verdict).toBe("DataCompatible");
+    expect(JSON.parse(JSON.stringify(post.mock.calls[0][1]))).toEqual(checkRequest);
+    expect(bound.sourceTable).toBe(decodeTarget.sourceTable);
+    await client.checkConfirmedDecode(id, { ...request, scopeColumn: "", categoryOrScope: null });
+    for (const value of [{}, null]) {
+      await expect(client.checkConfirmedDecode(id, { ...request, codeToMeaning: value } as AkumaCheckConfirmedDecodeRequest))
+        .rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    }
+    expect(post).toHaveBeenCalledTimes(2);
+    for (const invalid of [{ ...decodeTarget, kind: undefined }, { ...decodeTarget, scopeColumn: undefined }]) {
+      await expect(check({ ...compatibleCheck, target: invalid })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    }
+  });
+
+  it("enforces the inline and lookup limits on Check and List", async () => {
+    const inline = { kind: "inline_dictionary", sourceSchema: "a", sourceTable: "b", sourceColumn: "c" } as const;
+    for (const [target, limit] of [[inline, 100], [decodeTarget, 250]] as const) {
+      const pairs = Object.fromEntries(Array.from({ length: limit }, (_, i) => [String(i), "Active"]));
+      const preview = { categoryOrScope: null, codeToMeaning: pairs };
+      const body = { ...compatibleCheck, target, preview };
+      const active = [{ id: "c", version: 1, confirmedAt: "now", target, selection: preview, digests }];
+      const post = vi.fn().mockResolvedValue(body);
+      const get = vi.fn().mockResolvedValue({ active, drifted: [] });
+      const client = new AkumaClient({ post, get } as unknown as HttpClient);
+      const request = target === inline ? { ...inline, codeToMeaning: pairs } : checkRequest;
+      expect(await client.checkConfirmedDecode("s1", request)).toEqual(body);
+      expect((await client.listConfirmedDecodes("s1")).active).toEqual(active);
+      pairs.extra = "Extra";
+      if (target === inline) {
+        await expect(client.checkConfirmedDecode("s1", request)).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+        expect(post).toHaveBeenCalledTimes(1);
+      }
+      for (const invalid of [pairs, {}]) {
+        preview.codeToMeaning = invalid;
+        await expect(check(body)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+        await expect(client.listConfirmedDecodes("s1")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+      }
+    }
+  });
+
+  it("checks and lists inline dictionaries without lookup fields", async () => {
+    const target = { kind: "inline_dictionary", sourceSchema: "a", sourceTable: "b", sourceColumn: "c" } as const;
+    const req = { ...target, codeToMeaning: { A: "Active" } };
+    const warnings = [{ code: "unused_declared_codes", unusedDeclaredCodeCount: 1 }];
+    const body = { ...compatibleCheck, target, warnings };
+    const post = vi.fn().mockResolvedValue(body);
+    const active = [{ id: "c", version: 1, confirmedAt: "now", target, selection: body.preview, digests }];
+    const get = vi.fn().mockResolvedValue({ active, drifted: [] });
+    const client = new AkumaClient({ post, get } as unknown as HttpClient);
+    expect(await client.checkConfirmedDecode("s1", req)).toEqual(body);
+    expect(post).toHaveBeenCalledWith("/v1/akuma/sources/s1/confirmed-decodes/check", req);
+    expect((await client.listConfirmedDecodes("s1")).active).toEqual(active);
+    for (const bad of [{ ...req, lookupSchema: "s" }, { ...req, codeToMeaning: {} }, { ...req, kind: "lookup_table" },
+      { ...req, codeToMeaning: { A: "\u0085" } }, { ...req, codeToMeaning: { "\u0085": "Active" } }]) {
+      await expect(client.checkConfirmedDecode("s1", bad as typeof req)).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    }
+    for (const key of ["lookupSchema", "lookupTable", "codeColumn", "labelColumn", "scopeColumn", "categoryOrScope"]) {
+      for (const value of ["", null]) {
+        await expect(client.checkConfirmedDecode("s1", { ...req, [key]: value })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+      }
+    }
+    expect(post).toHaveBeenCalledTimes(1);
+    await client.checkConfirmedDecode("s1", { ...req, scopeColumn: undefined, categoryOrScope: undefined });
+    for (const bad of [
+      { target: { ...target, scopeColumn: "s" } },
+      { target: { ...target, categoryOrScope: null } },
+      { target: { ...target, categoryOrScope: "x" } },
+      { preview: { ...body.preview, codeToMeaning: { A: "\u0085" } } },
+      { warnings: [{ ...warnings[0], unusedDeclaredCodeCount: 0 }] },
+    ]) {
+      await expect(check({ ...body, ...bad })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    }
+  });
+
+  it.each(["proven_inline_case", "proven_inline_case_and_literal"])("keeps %s proofs", async (proofKind) => {
+    const confirmedSemantics = [{ ...semantic, proofKind }];
+    const result = await interactive({ status: "completed", result: { sql: "SELECT 1" }, confirmedSemantics, driftedSemantics: [] });
+    expect(result.confirmedSemantics).toEqual(confirmedSemantics);
+  });
+
   it("preserves an explicit expectedActiveVersion 0 and an empty failedCheck", async () => {
     const compatible = await check(compatibleCheck);
     if (!isAkumaCheckDataCompatible(compatible)) throw new Error("narrowing");
@@ -1208,7 +1380,7 @@ describe("confirmed lookup decodes", () => {
       version: 1,
       confirmedAt: "2026-12-01T00:00:00Z",
       target: decodeTarget,
-      selection: { categoryOrScope: null, codeToMeaning: {} },
+      selection: { categoryOrScope: null, codeToMeaning: { A: "Active" } },
       digests,
     };
     for (const body of [
@@ -1219,7 +1391,7 @@ describe("confirmed lookup decodes", () => {
       { active: [{ id: "d1" }], drifted: [] },
       { active: [{ ...activeEntry, version: 0 }], drifted: [] },
       { active: [{ ...activeEntry, digests: {} }], drifted: [] },
-      { active: [{ ...activeEntry, selection: { codeToMeaning: {} } }], drifted: [] },
+      { active: [{ ...activeEntry, selection: { codeToMeaning: { A: "Active" } } }], drifted: [] },
       { active: [], drifted: [{}] },
       { active: [{ ...activeEntry, digests: { ...digests, lookupDataSha256: 7 } }], drifted: [] },
       { active: [{ ...activeEntry, target: { ...decodeTarget, scopeColumn: 7 } }], drifted: [] },
@@ -1280,5 +1452,215 @@ describe("confirmed lookup decodes", () => {
     );
     expect(revoked.confirmedDecode.endedAt).toBe("2026-12-02T00:00:00Z");
     expect(revoked.confirmedDecode.endReason).toBe("revoked");
+  });
+});
+
+describe("Akuma tenant scoping", () => {
+  const input = { mode: "column_scope", tenantColumn: "org_id", tenantValueType: "text" } as const;
+  const now = "2026-01-02T00:00:00Z";
+  const policy = {
+    ...input, sourceId: "s", policyRevision: 2, createdAt: now, updatedAt: now,
+    rlsSessionSetting: null, tenantSchemaPrefix: null,
+    allowedTables: [], sharedReferenceTables: [], sharedReferenceSchemas: [],
+  };
+  const token = { sourceId: "s", policyRevision: 2, token: "kzt_v1.example", mode: input.mode, expiresAt: now };
+  const question = {
+    promptSha256: "a", count: 1, distinctTenantCount: 1, reason: "tenant_scope_unproven",
+    scoped: true, lastSeenAt: now, samplePrompt: null,
+  };
+  const unanswered = {
+    sourceId: "s", window: "24h", totalUnanswered: 2,
+    questions: [question, { ...question, promptSha256: "b", scoped: false, distinctTenantCount: 0, samplePrompt: "Sales?" }],
+  };
+  const receipt = {
+    mode: "column_ast", verified: true, scopedTables: 1, sharedReferenceTables: 0,
+    rlsArmed: false, checker: "sql_parser_pg+db_txn",
+  };
+  const completed = { status: "completed", result: { sql: "select 1" }, tenantScope: receipt };
+  const refusal = { status: "abstained", code: "tenant_scope_unproven" };
+  const interactive = (body: unknown) =>
+    new AkumaClient({ post: vi.fn().mockResolvedValue(body) } as unknown as HttpClient)
+      .queryInteractive({ dialect: "postgres", prompt: "Sales?" });
+
+  it("encodes the source and filters, sends only inputs and handles 204", async () => {
+    const base = "https://example.test/v1/akuma/sources/s%25/";
+    const fetchMock = vi.fn();
+    for (const body of [policy, policy, token, unanswered]) fetchMock.mockResolvedValueOnce(Response.json(body));
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = new AkumaClient(new HttpClient({ baseUrl: "https://example.test" }));
+      expect(await client.getTenantPolicy("s%")).toEqual(policy);
+      expect(await client.upsertTenantPolicy("s%", input)).toEqual(policy);
+      expect(await client.mintTenantToken("s%", { tenantValue: "a", ttlSeconds: 60 })).toEqual(token);
+      const result = await client.listUnansweredQuestions("s%", { window: "24h", scope: "all", limit: 100 });
+      expect(result.questions.map((q) => q.samplePrompt)).toEqual([null, "Sales?"]);
+      await expect(client.deleteTenantPolicy("s%")).resolves.toBeUndefined();
+      expect(fetchMock.mock.calls.map(([url, init]) => [init.method, url, init.body])).toEqual([
+        ["GET", base + "tenant-policy", undefined],
+        ["PUT", base + "tenant-policy", JSON.stringify(input)],
+        ["POST", base + "tenant-tokens", '{"tenantValue":"a","ttlSeconds":60}'],
+        ["GET", base + "unanswered-questions?window=24h&scope=all&limit=100", undefined],
+        ["DELETE", base + "tenant-policy", undefined],
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("rejects tenant policy deletes without an empty 204 response", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = new AkumaClient(new HttpClient({ baseUrl: "https://example.test" }));
+      for (const response of [
+        Response.json({ error: "not deleted" }),
+        new Response(null, { status: 200 }),
+        // Fetch forbids constructing a 204 with a body. Simulate a malformed transport.
+        Object.defineProperty(new Response(" "), "status", { value: 204 }),
+      ]) {
+        fetchMock.mockResolvedValueOnce(response);
+        await expect(client.deleteTenantPolicy("s")).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("supports schemas, the maximum TTL and server defaults", async () => {
+    const schema = { mode: "schema_per_tenant", tenantSchemaPrefix: "org_", sharedReferenceSchemas: ["ref"] } as const;
+    const response = { ...policy, ...schema, tenantColumn: null, tenantValueType: null };
+    const http = {
+      request: vi.fn().mockResolvedValue(response), get: vi.fn().mockResolvedValue(unanswered),
+      post: vi.fn().mockResolvedValue({ ...token, mode: schema.mode }),
+    };
+    const client = new AkumaClient(http as unknown as HttpClient);
+    await expect(client.upsertTenantPolicy("s", { ...schema, sharedReferenceSchemas: ["ref"] })).resolves.toEqual(response);
+    await client.mintTenantToken("s", { tenantSchema: "org_a", ttlSeconds: 86400 });
+    await client.listUnansweredQuestions("s");
+    expect(http.get).toHaveBeenCalledWith("/v1/akuma/sources/s/unanswered-questions");
+  });
+
+  it("refuses invalid inputs before HTTP", async () => {
+    const http = { get: vi.fn(), post: vi.fn(), request: vi.fn() };
+    const client = new AkumaClient(http as unknown as HttpClient);
+    const invalid = { code: "INVALID_REQUEST" };
+    for (const id of ["", ".", "..", " x", "x y", "s/1", "s?", "s#", "s\t"]) {
+      await expect(client.getTenantPolicy(id)).rejects.toMatchObject(invalid);
+      await expect(client.deleteTenantPolicy(id)).rejects.toMatchObject(invalid);
+    }
+    for (const bad of [
+      null, {}, { mode: "other" }, { ...input, tenantColumn: " " }, { ...input, tenantValueType: "int" },
+      { ...input, tenantSchemaPrefix: "s" }, { ...input, sharedReferenceSchemas: ["ref"] },
+      { ...input, allowedTables: Array.from({ length: 101 }, (_, i) => "public.t" + i) },
+      { ...input, allowedTables: ["public.t", "public.t"] },
+      { ...input, sharedReferenceTables: ["public.t", "public.t"] },
+      { mode: "schema_per_tenant", sharedReferenceSchemas: ["ref", "ref"] },
+      { ...input, sharedReferenceTables: [" "] }, { ...input, sharedReferenceTables: null },
+      ...[{ tenantColumn: "x" }, { tenantValueType: "text" }, { rlsSessionSetting: "app.org" },
+        { allowedTables: ["public.x"] }, { sharedReferenceTables: ["public.x"] }, { sharedReferenceSchemas: [1] }]
+        .map((fields) => ({ mode: "schema_per_tenant", ...fields })),
+    ]) await expect(client.upsertTenantPolicy("s", bad as never)).rejects.toMatchObject(invalid);
+    for (const bad of [
+      {}, { tenantValue: "a", tenantSchema: "b" }, { tenantSchema: " " }, { tenantValue: 1 },
+      ...[0, 59, 86401, 61.5, "60", true, null].map((ttlSeconds) => ({ tenantValue: "a", ttlSeconds })),
+    ]) await expect(client.mintTenantToken("s", bad as never)).rejects.toMatchObject(invalid);
+    for (const bad of [{ window: "1d" }, { scope: "owner" }, { limit: 0 }, { limit: 101 }, { limit: 1.5 }, { limit: true }]) {
+      await expect(client.listUnansweredQuestions("s", bad as never)).rejects.toMatchObject(invalid);
+    }
+    for (const mock of Object.values(http)) expect(mock).not.toHaveBeenCalled();
+  });
+
+  it("requires typed policy, token, and question fields including nullable samplePrompt", async () => {
+    const get = vi.fn(), post = vi.fn();
+    const client = new AkumaClient({ get, post } as unknown as HttpClient);
+    const invalid = { code: "INVALID_RESPONSE" };
+    const schemaPolicy = { ...policy, mode: "schema_per_tenant", tenantColumn: null, tenantValueType: null };
+    for (const bad of [without(policy, "updatedAt"), { ...policy, policyRevision: 0 },
+      without(schemaPolicy, "tenantColumn"), without(schemaPolicy, "tenantValueType"),
+      without(policy, "rlsSessionSetting"), without(policy, "tenantSchemaPrefix"),
+      { ...policy, allowedTables: null }, { ...policy, tenantValueType: null }]) {
+      get.mockResolvedValueOnce(bad);
+      await expect(client.getTenantPolicy("s")).rejects.toMatchObject(invalid);
+    }
+    for (const bad of [without(token, "token"), { ...token, token: "other.example" },
+      { ...token, mode: "other" }, { ...token, policyRevision: true }]) {
+      post.mockResolvedValueOnce(bad);
+      await expect(client.mintTenantToken("s", { tenantValue: "a" })).rejects.toMatchObject(invalid);
+    }
+    get.mockResolvedValueOnce({ ...unanswered, questions: [{ ...question, scoped: false }] });
+    expect((await client.listUnansweredQuestions("s")).questions[0].samplePrompt).toBeNull();
+    for (const bad of [without(unanswered, "questions"), { ...unanswered, totalUnanswered: -1 },
+      ...[without(question, "samplePrompt"), { ...question, samplePrompt: 1 }, { ...question, scoped: 0 },
+        { ...question, samplePrompt: "Sales?" },
+        { ...question, distinctTenantCount: -1 }].map((q) => ({ ...unanswered, questions: [q] }))]) {
+      get.mockResolvedValueOnce(bad);
+      await expect(client.listUnansweredQuestions("s")).rejects.toMatchObject(invalid);
+    }
+  });
+
+  it("accepts only verified receipts on completed queries and string codes", async () => {
+    expect((await interactive(completed)).tenantScope).toEqual(receipt);
+    expect((await interactive(refusal)).code).toBe("tenant_scope_unproven");
+    expect((await interactive({ status: "unmatched", code: "no_match" })).code).toBe("no_match");
+    const armed = { ...receipt, mode: "column_ast_and_rls", rlsArmed: true };
+    expect((await interactive({ ...completed, tenantScope: armed })).tenantScope).toEqual(armed);
+    const clarification = { clarificationToken: "t", question: "Which?", expiresAt: now,
+      options: [{ id: "1", label: "a" }, { id: "2", label: "b" }] };
+    for (const bad of [
+      { ...without(completed, "tenantScope"), code: refusal.code },
+      { ...completed, code: refusal.code }, { ...completed, code: "other" },
+      { ...completed, tenantScope: { ...armed, rlsArmed: false } },
+      { ...completed, tenantScope: { ...armed, checker: "sql_parser_pg" } },
+      { ...completed, tenantScope: { ...armed, mode: "column_ast" } },
+      { ...completed, tenantScope: { ...armed, mode: "schema_per_tenant" } },
+      { ...refusal, tenantScope: receipt }, { status: "needs_clarification", clarification, tenantScope: receipt },
+      { ...refusal, code: null }, { ...refusal, code: 1 },
+      ...[null, without(receipt, "rlsArmed"), ...[{ mode: "other" }, { checker: "other" }, { verified: false },
+        { verified: 1 }, { scopedTables: -1 }, { sharedReferenceTables: 1.5 }, { rlsArmed: 0 }]
+        .map((fields) => ({ ...receipt, ...fields }))].map((tenantScope) => ({ ...completed, tenantScope })),
+    ]) await expect(interactive(bad)).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
+});
+
+describe("owner source operations", () => {
+  it("uses the source route, preserves false and zero, and requires empty deletes", async () => {
+    const request = vi.fn().mockResolvedValue({});
+    const deleteNoContent = vi.fn();
+    const client = new AkumaClient({ request, deleteNoContent } as unknown as HttpClient);
+    const base = "/v1/akuma/sources/src";
+    const curation = { entityKind: "column" as const, entityName: "orders.cost", excludedFromQueries: true };
+    const alert = { name: "Daily", targetType: "verified_query", savedQueryId: "q", schedule: "daily",
+      conditionType: "threshold_gt", thresholdValue: 0, cooldownMinutes: 0, endpointId: "web" } as const;
+    await client.listCuration("src");
+    await client.upsertCurationRule("src", curation);
+    await client.listSavedQueries("src");
+    await client.createSavedQuery("src", { name: "Total", sql: "SELECT 1" });
+    await client.updateSavedQuery("src", "q", { favorite: false });
+    await client.verifySavedQuery("src", "q", { expectedSqlDigest: "digest" });
+    await client.runSavedQuery("src", "q", { requireVerified: true });
+    await client.unverifySavedQuery("src", "q");
+    await client.listAlerts("src");
+    await client.createAlert("src", alert);
+    await client.updateAlert("src", "a", { status: "paused" });
+    await client.listAlertEvents("src", "a");
+    request.mockResolvedValueOnce({ status: "dry_run", matched: false });
+    expect((await client.evaluateAlert("src", "a", { dryRun: true })).matched).toBe(false);
+    expect(request.mock.calls).toEqual([
+      ["GET", base + "/curation"], ["PUT", base + "/curation", curation],
+      ["GET", base + "/saved-queries"], ["POST", base + "/saved-queries", { name: "Total", sql: "SELECT 1" }],
+      ["PATCH", base + "/saved-queries/q", { favorite: false }],
+      ["POST", base + "/saved-queries/q/verify", { expectedSqlDigest: "digest" }],
+      ["POST", base + "/saved-queries/q/run", { requireVerified: true }],
+      ["POST", base + "/saved-queries/q/unverify"],
+      ["GET", base + "/alerts"], ["POST", base + "/alerts", alert],
+      ["PATCH", base + "/alerts/a", { status: "paused" }], ["GET", base + "/alerts/a/events"],
+      ["POST", base + "/alerts/a/evaluate", { dryRun: true }],
+    ]);
+    await client.deleteCurationRule("src", "c");
+    await client.deleteSavedQuery("src", "q");
+    await client.deleteAlert("src", "a");
+    await expect(client.deleteAlert("src", "..")).rejects.toBeInstanceOf(KaizenError);
+    expect(deleteNoContent.mock.calls).toEqual([[base + "/curation/c"], [base + "/saved-queries/q"], [base + "/alerts/a"]]);
   });
 });

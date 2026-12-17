@@ -5,7 +5,7 @@ import { HttpClient } from "../core/http";
 import type { EnzanPricingOfferUpsertRequest } from "../types/enzan";
 
 describe("8.2-public types are exported from package root", () => {
-  it("exposes the new live-pricing types from @kaizen/sdk barrel", async () => {
+  it("exposes the new live-pricing types from @kaizen-ai-systems/sdk barrel", async () => {
     // codex-reviewer finding #1: live-pricing types must be importable
     // from the package root, not just from internal type modules.
     // Type-only verification — if any of these names are missing from

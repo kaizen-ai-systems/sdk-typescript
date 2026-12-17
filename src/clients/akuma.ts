@@ -3,6 +3,8 @@ import { HttpClient } from "../core/http";
 import {
   AkumaCheckConfirmedDecodeCompatibleResponse,
   AkumaCheckConfirmedDecodeRefusedResponse,
+  AkumaSuggestConfirmedDecodesRequest,
+  AkumaSuggestConfirmedDecodesResponse,
   AkumaCheckConfirmedDecodeRequest,
   AkumaCheckConfirmedDecodeResponse,
   AkumaClarification,
@@ -12,6 +14,23 @@ import {
   AkumaConfirmedSemantic,
   AkumaListConfirmedDecodesResponse,
   AkumaRevokeConfirmedDecodeRequest,
+  AkumaCurationInput,
+  AkumaCurationRule,
+  AkumaCurationResponse,
+  AkumaCreateSavedQueryRequest,
+  AkumaUpdateSavedQueryRequest,
+  AkumaVerifySavedQueryRequest,
+  AkumaRunSavedQueryRequest,
+  AkumaSavedQuery,
+  AkumaSavedQueriesResponse,
+  AkumaSavedQueryRun,
+  AkumaCreateAlertRequest,
+  AkumaUpdateAlertRequest,
+  AkumaEvaluateAlertRequest,
+  AkumaAlertRule,
+  AkumaAlertsResponse,
+  AkumaAlertEvent,
+  AkumaAlertEventsResponse,
   AkumaInteractiveQueryRequest,
   AkumaCreateMetricDefinitionRequest,
   AkumaCreateMetricDefinitionResponse,
@@ -21,6 +40,12 @@ import {
   AkumaExplainResponse,
   AkumaInteractiveConsumeRequest,
   AkumaInteractiveQueryResponse,
+  AkumaTenantPolicyInput,
+  AkumaSourceTenantPolicy,
+  AkumaTenantTokenRequest,
+  AkumaTenantTokenResponse,
+  AkumaListUnansweredQuestionsRequest,
+  AkumaUnansweredQuestionsResponse,
   AkumaProvenance,
   AkumaProvenanceFilter,
   AkumaProvenanceJoin,
@@ -32,6 +57,7 @@ import {
   AkumaSchemaResponse,
   AkumaSourceMutationResponse,
   AkumaSourcesResponse,
+  Guardrails,
 } from "../types/akuma";
 
 function interactiveResponseErrorData(response: unknown): Record<string, unknown> {
@@ -74,8 +100,7 @@ function optionalStringsProblem(field: string, value: Record<string, unknown>, k
 }
 
 const confirmedDecodeColumnFields = ["sourceSchema", "sourceTable", "sourceColumn"] as const;
-const confirmedDecodeTargetFields = [
-  ...confirmedDecodeColumnFields,
+const confirmedDecodeLookupFields = [
   "lookupSchema",
   "lookupTable",
   "codeColumn",
@@ -100,24 +125,53 @@ const confirmedSemanticStringFields = [
 /** Problem with a column object (three non-empty source names), if any. */
 function confirmedDecodeColumnProblem(field: string, value: unknown): string | undefined {
   if (!isObject(value)) return `${field} must be an object`;
+  if (hasMember(value, "kind") && value.kind !== "lookup_table" && value.kind !== "inline_dictionary") {
+    return `${field}.kind must identify a lookup table or inline dictionary`;
+  }
+  if (value.kind === "inline_dictionary" && hasMember(value, "categoryOrScope")) {
+    return `${field} cannot include categoryOrScope for an inline dictionary`;
+  }
   const missing = missingStringField(value, confirmedDecodeColumnFields);
   return missing ? `${field}.${missing} must be a non-empty string` : undefined;
 }
 
-/** Problem with a catalog-verified target (seven names, optional scopeColumn), if any. */
+const inlineEncoder = new TextEncoder();
+
+function validInlineValue(v: unknown, limit: number): boolean {
+  return typeof v === "string" && /\P{White_Space}/u.test(v) && !/[\u0000\uD800-\uDFFF]/u.test(v) && inlineEncoder.encode(v).length <= limit;
+}
+
+function validInlineDictionary(pairs: unknown): boolean {
+  if (!isObject(pairs)) return false;
+  const entries = Object.entries(pairs);
+  return entries.length >= 1 && entries.length <= 100 && entries.every(([key, value]) => validInlineValue(key, 64) && validInlineValue(value, 128));
+}
+
 function confirmedDecodeTargetProblem(field: string, value: unknown): string | undefined {
   if (!isObject(value)) return `${field} must be an object`;
-  const missing = missingStringField(value, confirmedDecodeTargetFields);
+  const problem = confirmedDecodeColumnProblem(field, value);
+  if (problem) return problem;
+  if (value.kind === "inline_dictionary") {
+    return [...confirmedDecodeLookupFields, "scopeColumn"].some((key) => hasMember(value, key))
+      ? "inline targets cannot include lookup fields" : undefined;
+  }
+  const missing = missingStringField(value, confirmedDecodeLookupFields);
   if (missing) return `${field}.${missing} must be a non-empty string`;
   return optionalStringsProblem(field, value, ["scopeColumn"]);
 }
 
 /** Problem with an owner selection (codeToMeaning map, required nullable
  * categoryOrScope), if any. */
-function confirmedDecodeSelectionProblem(field: string, value: unknown): string | undefined {
+function confirmedDecodeSelectionProblem(field: string, value: unknown, target: unknown): string | undefined {
   if (!isObject(value)) return `${field} must be an object`;
   if (!isObject(value.codeToMeaning) || Object.values(value.codeToMeaning).some((label) => typeof label !== "string")) {
     return `${field}.codeToMeaning must be an object of strings`;
+  }
+  if (isObject(target) && target.kind === "inline_dictionary") {
+    if (value.categoryOrScope !== null || !validInlineDictionary(value.codeToMeaning)) return "invalid inline selection";
+  } else {
+    const pairCount = Object.keys(value.codeToMeaning).length;
+    if (pairCount < 1 || pairCount > 250) return "lookup selection must contain 1–250 pairs";
   }
   // An omitted categoryOrScope is undefined, which is neither null nor a string.
   if (value.categoryOrScope !== null && typeof value.categoryOrScope !== "string") {
@@ -148,6 +202,9 @@ function confirmedDecodeWarningProblem(entry: unknown): string | undefined {
   }
   if (hasMember(entry, "competingScopeCount") && !integerAtLeast(entry.competingScopeCount, 1)) {
     return "warnings entry competingScopeCount must be an integer >= 1";
+  }
+  if (hasMember(entry, "unusedDeclaredCodeCount") && !integerAtLeast(entry.unusedDeclaredCodeCount, 1)) {
+    return "warnings entry unusedDeclaredCodeCount must be an integer >= 1";
   }
   return undefined;
 }
@@ -264,6 +321,30 @@ function confirmedDecodeResponseError(response: unknown, detail: string): Kaizen
   );
 }
 
+function validSuggestionResponse(value: unknown, req: AkumaSuggestConfirmedDecodesRequest): value is AkumaSuggestConfirmedDecodesResponse {
+  if (!isObject(value)) return false;
+  if (req.sourceSchema === undefined) {
+    const validColumn = (c: unknown): c is Record<string, unknown> =>
+      isObject(c) && !missingStringField(c, confirmedDecodeColumnFields) && typeof c.alreadyConfirmed === "boolean";
+    return value.mode === "discover" && Object.keys(value).length === 3 &&
+      Array.isArray(value.lookupCandidates) && value.lookupCandidates.length <= 25 &&
+      value.lookupCandidates.every((c) => validColumn(c) && !missingStringField(c, confirmedDecodeLookupFields) &&
+        (c.scopeColumn === undefined || nonEmptyString(c.scopeColumn)) &&
+        (c.reason === "foreign_key" || c.reason === "name_match")) &&
+      Array.isArray(value.inlineCandidates) && value.inlineCandidates.length <= 25 &&
+      value.inlineCandidates.every((c) => validColumn(c) && nonEmptyString(c.sourceType) &&
+        integerAtLeast(c.estimatedDistinct, 0) && c.estimatedDistinct <= 100);
+  }
+  if (value.mode !== "codes" || !Array.isArray(value.codes)) return false;
+  if (value.status === "refused") {
+    return Object.keys(value).length === 4 && nonEmptyString(value.refusalReason) && value.codes.length === 0;
+  }
+  return value.status === "ok" && Object.keys(value).length === 8 && nonEmptyString(value.sourceType) &&
+    confirmedDecodeColumnFields.every((key) => value[key] === req[key]) && typeof value.alreadyConfirmed === "boolean" &&
+    value.codes.length > 0 && value.codes.length <= 100 && new Set(value.codes).size === value.codes.length &&
+    value.codes.every((code) => validInlineValue(code, 64));
+}
+
 /** Problem with a Check verdict, if any. Every present check and warning entry
  * is complete for any verdict; unknown verdicts otherwise pass through. */
 function checkConfirmedDecodeProblem(response: Record<string, unknown>): string | undefined {
@@ -281,7 +362,7 @@ function checkConfirmedDecodeProblem(response: Record<string, unknown>): string 
     if (!Array.isArray(response.warnings)) return "warnings must be an array";
     return (
       confirmedDecodeTargetProblem("target", response.target) ??
-      confirmedDecodeSelectionProblem("preview", response.preview) ??
+      confirmedDecodeSelectionProblem("preview", response.preview, response.target) ??
       confirmedDecodeDigestsProblem("digests", response.digests)
     );
   }
@@ -348,7 +429,7 @@ function listConfirmedDecodesProblem(response: Record<string, unknown>): string 
     if (!integerAtLeast(entry.version, 1)) return "active entry version must be an integer >= 1";
     const problem =
       confirmedDecodeTargetProblem("active entry target", entry.target) ??
-      confirmedDecodeSelectionProblem("active entry selection", entry.selection) ??
+      confirmedDecodeSelectionProblem("active entry selection", entry.selection, entry.target) ??
       confirmedDecodeDigestsProblem("active entry digests", entry.digests);
     if (problem) return problem;
   }
@@ -357,6 +438,76 @@ function listConfirmedDecodesProblem(response: Record<string, unknown>): string 
     if (problem) return `drifted ${problem}`;
   }
   return undefined;
+}
+
+function sourceItem(id: string): string {
+  if (!nonEmptyString(id) || id === "." || id === "..") {
+    throw new KaizenError("Invalid resource ID", undefined, "INVALID_REQUEST");
+  }
+  return encodeURIComponent(id);
+}
+
+function tenantPath(sourceId: string, resource: string): string {
+  if (!nonEmptyString(sourceId) || sourceId === "." || sourceId === ".." || /[/?#\s]/u.test(sourceId)) {
+    throw new KaizenError("invalid sourceId", undefined, "INVALID_REQUEST");
+  }
+  return `/v1/akuma/sources/${encodeURIComponent(sourceId)}/${resource}`;
+}
+
+function validTenantNames(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= 100 && Array.from(value).every(nonEmptyString) &&
+    new Set(value).size === value.length;
+}
+
+function validTenantPolicy(value: unknown): value is AkumaTenantPolicyInput {
+  if (!isObject(value)) return false;
+  const { allowedTables = [], sharedReferenceTables = [], sharedReferenceSchemas = [] } = value;
+  if (!validTenantNames(allowedTables) || !validTenantNames(sharedReferenceTables) ||
+      !validTenantNames(sharedReferenceSchemas)) return false;
+  if (value.mode === "column_scope") {
+    return nonEmptyString(value.tenantColumn) &&
+      (value.tenantValueType === "text" || value.tenantValueType === "uuid" || value.tenantValueType === "int64") &&
+      (absent(value.rlsSessionSetting) || nonEmptyString(value.rlsSessionSetting)) &&
+      absent(value.tenantSchemaPrefix) && sharedReferenceSchemas.length === 0;
+  }
+  return value.mode === "schema_per_tenant" &&
+    absent(value.tenantColumn) && absent(value.tenantValueType) && absent(value.rlsSessionSetting) &&
+    allowedTables.length === 0 && sharedReferenceTables.length === 0 &&
+    (absent(value.tenantSchemaPrefix) || nonEmptyString(value.tenantSchemaPrefix));
+}
+
+function parseTenantPolicy(value: unknown): AkumaSourceTenantPolicy {
+  if (!isObject(value) || !validTenantPolicy(value) || !integerAtLeast(value.policyRevision, 1) ||
+      missingStringField(value, ["sourceId", "createdAt", "updatedAt"]) ||
+      ["tenantColumn", "tenantValueType", "rlsSessionSetting", "tenantSchemaPrefix"].some(
+        (key) => !hasMember(value, key) || value[key] === undefined,
+      ) ||
+      !value.allowedTables || !value.sharedReferenceTables || !value.sharedReferenceSchemas) {
+    throw new KaizenError("invalid tenant policy response", undefined, "INVALID_RESPONSE");
+  }
+  return value as unknown as AkumaSourceTenantPolicy;
+}
+
+function validUnansweredWindow(value: unknown): value is AkumaUnansweredQuestionsResponse["window"] {
+  return value === "24h" || value === "7d" || value === "30d";
+}
+
+function validUnansweredQuestions(value: unknown): value is AkumaUnansweredQuestionsResponse {
+  return isObject(value) && nonEmptyString(value.sourceId) && validUnansweredWindow(value.window) &&
+    integerAtLeast(value.totalUnanswered, 0) && Array.isArray(value.questions) &&
+    value.questions.every((q) => isObject(q) && typeof q.promptSha256 === "string" &&
+      integerAtLeast(q.count, 1) && integerAtLeast(q.distinctTenantCount, 0) &&
+      typeof q.reason === "string" && typeof q.scoped === "boolean" && nonEmptyString(q.lastSeenAt) &&
+      (q.samplePrompt === null || (!q.scoped && typeof q.samplePrompt === "string")));
+}
+
+function validTenantScope(value: unknown): boolean {
+  return isObject(value) && value.verified === true &&
+    (value.mode === "column_ast" || value.mode === "column_ast_and_rls" || value.mode === "schema_per_tenant") &&
+    value.rlsArmed === (value.mode === "column_ast_and_rls") &&
+    (!value.rlsArmed || value.checker === "sql_parser_pg+db_txn") &&
+    (value.checker === "sql_parser_pg" || value.checker === "sql_parser_pg+db_txn") &&
+    integerAtLeast(value.scopedTables, 0) && integerAtLeast(value.sharedReferenceTables, 0);
 }
 
 function parseAkumaInteractiveResponse(response: unknown): AkumaInteractiveQueryResponse {
@@ -389,6 +540,14 @@ function parseAkumaInteractiveResponse(response: unknown): AkumaInteractiveQuery
       undefined,
       payloadData,
     );
+  }
+  if ((hasMember(payloadData, "code") && typeof payload.code !== "string") ||
+      (payload.status === "completed" && payload.code === "tenant_scope_unproven")) {
+    throw new KaizenError("invalid interactive response code", undefined, "INVALID_RESPONSE", undefined, payloadData);
+  }
+  if (hasMember(payloadData, "tenantScope") &&
+      (payload.status !== "completed" || payload.code || !validTenantScope(payload.tenantScope))) {
+    throw new KaizenError("invalid interactive tenantScope", undefined, "INVALID_RESPONSE", undefined, payloadData);
   }
   // abstained may carry `result: null`; abstainedEnvelopeProblem below owns
   // every abstained result shape.
@@ -662,6 +821,86 @@ export class AkumaClient {
     return parseAkumaInteractiveResponse(response);
   }
 
+  async listCuration(sourceId: string): Promise<AkumaCurationResponse> {
+    const path = tenantPath(sourceId, "curation");
+    return this.http.request<AkumaCurationResponse>("GET", path);
+  }
+
+  async upsertCurationRule(sourceId: string, request: AkumaCurationInput): Promise<AkumaCurationRule> {
+    const path = tenantPath(sourceId, "curation");
+    return this.http.request<AkumaCurationRule>("PUT", path, request);
+  }
+
+  async deleteCurationRule(sourceId: string, ruleId: string): Promise<void> {
+    const path = tenantPath(sourceId, "curation") + "/" + sourceItem(ruleId);
+    return this.http.deleteNoContent(path);
+  }
+
+  async listSavedQueries(sourceId: string): Promise<AkumaSavedQueriesResponse> {
+    const path = tenantPath(sourceId, "saved-queries");
+    return this.http.request<AkumaSavedQueriesResponse>("GET", path);
+  }
+
+  async createSavedQuery(sourceId: string, request: AkumaCreateSavedQueryRequest): Promise<AkumaSavedQuery> {
+    const path = tenantPath(sourceId, "saved-queries");
+    return this.http.request<AkumaSavedQuery>("POST", path, request);
+  }
+
+  async updateSavedQuery(sourceId: string, queryId: string, request: AkumaUpdateSavedQueryRequest): Promise<AkumaSavedQuery> {
+    const path = tenantPath(sourceId, "saved-queries") + "/" + sourceItem(queryId);
+    return this.http.request<AkumaSavedQuery>("PATCH", path, request);
+  }
+
+  async deleteSavedQuery(sourceId: string, queryId: string): Promise<void> {
+    const path = tenantPath(sourceId, "saved-queries") + "/" + sourceItem(queryId);
+    return this.http.deleteNoContent(path);
+  }
+
+  async verifySavedQuery(sourceId: string, queryId: string, request?: AkumaVerifySavedQueryRequest): Promise<AkumaSavedQuery> {
+    const path = tenantPath(sourceId, "saved-queries") + "/" + sourceItem(queryId) + "/verify";
+    return this.http.request<AkumaSavedQuery>("POST", path, request ?? {});
+  }
+
+  async unverifySavedQuery(sourceId: string, queryId: string): Promise<AkumaSavedQuery> {
+    const path = tenantPath(sourceId, "saved-queries") + "/" + sourceItem(queryId) + "/unverify";
+    return this.http.request<AkumaSavedQuery>("POST", path);
+  }
+
+  async runSavedQuery(sourceId: string, queryId: string, request?: AkumaRunSavedQueryRequest): Promise<AkumaSavedQueryRun> {
+    const path = tenantPath(sourceId, "saved-queries") + "/" + sourceItem(queryId) + "/run";
+    return this.http.request<AkumaSavedQueryRun>("POST", path, request ?? {});
+  }
+
+  async listAlerts(sourceId: string): Promise<AkumaAlertsResponse> {
+    const path = tenantPath(sourceId, "alerts");
+    return this.http.request<AkumaAlertsResponse>("GET", path);
+  }
+
+  async createAlert(sourceId: string, request: AkumaCreateAlertRequest): Promise<AkumaAlertRule> {
+    const path = tenantPath(sourceId, "alerts");
+    return this.http.request<AkumaAlertRule>("POST", path, request);
+  }
+
+  async updateAlert(sourceId: string, alertId: string, request: AkumaUpdateAlertRequest): Promise<AkumaAlertRule> {
+    const path = tenantPath(sourceId, "alerts") + "/" + sourceItem(alertId);
+    return this.http.request<AkumaAlertRule>("PATCH", path, request);
+  }
+
+  async deleteAlert(sourceId: string, alertId: string): Promise<void> {
+    const path = tenantPath(sourceId, "alerts") + "/" + sourceItem(alertId);
+    return this.http.deleteNoContent(path);
+  }
+
+  async listAlertEvents(sourceId: string, alertId: string): Promise<AkumaAlertEventsResponse> {
+    const path = tenantPath(sourceId, "alerts") + "/" + sourceItem(alertId) + "/events";
+    return this.http.request<AkumaAlertEventsResponse>("GET", path);
+  }
+
+  async evaluateAlert(sourceId: string, alertId: string, request?: AkumaEvaluateAlertRequest): Promise<AkumaAlertEvent> {
+    const path = tenantPath(sourceId, "alerts") + "/" + sourceItem(alertId) + "/evaluate";
+    return this.http.request<AkumaAlertEvent>("POST", path, request ?? {});
+  }
+
   async createMetricDefinition(req: AkumaCreateMetricDefinitionRequest): Promise<AkumaCreateMetricDefinitionResponse> {
     if (!req || typeof req.idempotencyKey !== "string" || req.idempotencyKey.trim() === "") {
       throw new KaizenError("idempotencyKey is required", undefined, "INVALID_REQUEST");
@@ -678,14 +917,111 @@ export class AkumaClient {
     return this.http.request<AkumaForgetMetricDefinitionResponse>("DELETE", `/v1/akuma/metric-definitions/${encodeURIComponent(id)}`);
   }
 
-  /** Verify a lookup-table decode of a source column (default-off). Branch on
+  async getTenantPolicy(sourceId: string): Promise<AkumaSourceTenantPolicy> {
+    return parseTenantPolicy(await this.http.get(tenantPath(sourceId, "tenant-policy")));
+  }
+
+  async upsertTenantPolicy(sourceId: string, policy: AkumaTenantPolicyInput): Promise<AkumaSourceTenantPolicy> {
+    const path = tenantPath(sourceId, "tenant-policy");
+    if (!validTenantPolicy(policy)) {
+      throw new KaizenError("invalid tenant policy", undefined, "INVALID_REQUEST");
+    }
+    // Only send writable fields, even when the caller passes a previously read policy.
+    const { mode, tenantColumn, tenantValueType, rlsSessionSetting, allowedTables,
+      sharedReferenceTables, tenantSchemaPrefix, sharedReferenceSchemas } = policy;
+    return parseTenantPolicy(await this.http.request("PUT", path, {
+      mode, tenantColumn, tenantValueType, rlsSessionSetting, allowedTables,
+      sharedReferenceTables, tenantSchemaPrefix, sharedReferenceSchemas,
+    }));
+  }
+
+  async deleteTenantPolicy(sourceId: string): Promise<void> {
+    await this.http.deleteNoContent(tenantPath(sourceId, "tenant-policy"));
+  }
+
+  async mintTenantToken(sourceId: string, req: AkumaTenantTokenRequest): Promise<AkumaTenantTokenResponse> {
+    const path = tenantPath(sourceId, "tenant-tokens");
+    if (!isObject(req) ||
+        !((nonEmptyString(req.tenantValue) && req.tenantSchema === undefined) ||
+          (nonEmptyString(req.tenantSchema) && req.tenantValue === undefined)) ||
+        (req.ttlSeconds !== undefined && (!integerAtLeast(req.ttlSeconds, 60) || req.ttlSeconds > 86400))) {
+      throw new KaizenError("invalid tenant token request", undefined, "INVALID_REQUEST");
+    }
+    const { tenantValue, tenantSchema, ttlSeconds } = req;
+    const token = await this.http.post<unknown>(path, { tenantValue, tenantSchema, ttlSeconds });
+    if (!isObject(token) || typeof token.token !== "string" || !token.token.startsWith("kzt_v1.") ||
+        missingStringField(token, ["sourceId", "expiresAt"]) ||
+        !integerAtLeast(token.policyRevision, 1) || (token.mode !== "column_scope" && token.mode !== "schema_per_tenant")) {
+      throw new KaizenError("invalid tenant token response", undefined, "INVALID_RESPONSE");
+    }
+    return token as unknown as AkumaTenantTokenResponse;
+  }
+
+  async listUnansweredQuestions(
+    sourceId: string, filters: AkumaListUnansweredQuestionsRequest = {},
+  ): Promise<AkumaUnansweredQuestionsResponse> {
+    const path = tenantPath(sourceId, "unanswered-questions");
+    if (!isObject(filters) ||
+        (filters.window !== undefined && !validUnansweredWindow(filters.window)) ||
+        (filters.scope !== undefined && filters.scope !== "all" && filters.scope !== "scoped" && filters.scope !== "unscoped") ||
+        (filters.limit !== undefined && (!integerAtLeast(filters.limit, 1) || filters.limit > 100))) {
+      throw new KaizenError("invalid unanswered questions filters", undefined, "INVALID_REQUEST");
+    }
+    const params = new URLSearchParams();
+    if (filters.window !== undefined) params.set("window", filters.window);
+    if (filters.scope !== undefined) params.set("scope", filters.scope);
+    if (filters.limit !== undefined) params.set("limit", String(filters.limit));
+    const query = params.toString();
+    const result = await this.http.get<unknown>(query ? `${path}?${query}` : path);
+    if (!validUnansweredQuestions(result)) {
+      throw new KaizenError("invalid unanswered questions response", undefined, "INVALID_RESPONSE");
+    }
+    return result;
+  }
+
+  /** Discover catalog candidates or observed codes without staging or confirming a meaning. */
+  async suggestConfirmedDecodes(sourceId: string, req: AkumaSuggestConfirmedDecodesRequest = {}): Promise<AkumaSuggestConfirmedDecodesResponse> {
+    const path = confirmedDecodesPath(sourceId, "/suggest");
+    if (!isObject(req) || (confirmedDecodeColumnFields.some((key) => req[key] !== undefined) &&
+      missingStringField(req, confirmedDecodeColumnFields))) {
+      throw new KaizenError("supply all three source identifiers", undefined, "INVALID_REQUEST");
+    }
+    const { sourceSchema, sourceTable, sourceColumn, guardrails } = req;
+    const body: AkumaSuggestConfirmedDecodesRequest = sourceSchema === undefined
+      ? {} : { sourceSchema, sourceTable, sourceColumn };
+    if (guardrails !== undefined) {
+      if (!isObject(guardrails)) {
+        throw new KaizenError("guardrails must be an object", undefined, "INVALID_REQUEST");
+      }
+      const fields: (keyof Guardrails)[] = ["readOnly", "allowTables", "denyTables", "denyColumns", "maxRows", "timeoutSecs"];
+      body.guardrails = Object.fromEntries(
+        fields.filter((key) => hasMember(guardrails, key)).map((key) => [key, guardrails[key]]),
+      );
+    }
+    const response = await this.http.post<unknown>(path, body);
+    if (!validSuggestionResponse(response, body)) {
+      throw new KaizenError("invalid confirmed decode suggestion response", undefined, "INVALID_RESPONSE");
+    }
+    return response;
+  }
+
+  /** Verify a lookup or inline decode of a source column (default-off). Branch on
    * `verdict`: only `DataCompatible` returns a `verificationId` to confirm. */
   async checkConfirmedDecode(sourceId: string, req: AkumaCheckConfirmedDecodeRequest): Promise<AkumaCheckConfirmedDecodeResponse> {
     const path = confirmedDecodesPath(sourceId, "/check");
     if (!isObject(req)) {
       throw new KaizenError("check request is required", undefined, "INVALID_REQUEST");
     }
-    return parseCheckConfirmedDecodeResponse(await this.http.post<unknown>(path, req));
+    // Validate the members JSON.stringify sends. Response members stay strict.
+    const request = Object.fromEntries(Object.entries(req).filter(([, value]) => value !== undefined));
+    const problem = confirmedDecodeTargetProblem("request", request);
+    const mixed = request.kind === "inline_dictionary"
+      ? !validInlineDictionary(request.codeToMeaning)
+      : request.codeToMeaning !== undefined;
+    if (problem || mixed) {
+      throw new KaizenError(problem ?? "invalid confirmed decode request", undefined, "INVALID_REQUEST");
+    }
+    return parseCheckConfirmedDecodeResponse(await this.http.post<unknown>(path, request));
   }
 
   /** Confirm a DataCompatible Check. idempotencyKey is required and sent as the
@@ -757,6 +1093,11 @@ export class AkumaClient {
   /** Create a live Akuma data source */
   async createSource(req: AkumaCreateSourceRequest): Promise<AkumaSourceMutationResponse> {
     return this.http.post<AkumaSourceMutationResponse>("/v1/akuma/sources", req);
+  }
+
+  /** Create or reopen the owner's read-only Orders Sample source */
+  async createSampleSource(): Promise<AkumaSourceMutationResponse> {
+    return this.http.post<AkumaSourceMutationResponse>("/v1/akuma/sources/sample", {});
   }
 
   /** Delete a persisted Akuma data source */

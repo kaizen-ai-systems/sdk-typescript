@@ -1,4 +1,4 @@
-// @kaizen/sdk - Official TypeScript SDK for Kaizen AI Systems
+// @kaizen-ai-systems/sdk - Official TypeScript SDK for Kaizen AI Systems
 // Products: Akuma (NL→SQL) | Enzan (GPU Cost) | Sōzō (Synthetic Data)
 
 import { KaizenClient } from "./client";
@@ -8,6 +8,23 @@ export type { KaizenConfig } from "./core/config";
 export { KaizenAuthError, KaizenError, KaizenRateLimitError } from "./core/errors";
 
 export type {
+  AkumaCurationInput,
+  AkumaCurationRule,
+  AkumaCurationResponse,
+  AkumaCreateSavedQueryRequest,
+  AkumaUpdateSavedQueryRequest,
+  AkumaVerifySavedQueryRequest,
+  AkumaRunSavedQueryRequest,
+  AkumaSavedQuery,
+  AkumaSavedQueriesResponse,
+  AkumaSavedQueryRun,
+  AkumaCreateAlertRequest,
+  AkumaUpdateAlertRequest,
+  AkumaEvaluateAlertRequest,
+  AkumaAlertRule,
+  AkumaAlertsResponse,
+  AkumaAlertEvent,
+  AkumaAlertEventsResponse,
   AkumaInteractiveQueryRequest,
   AkumaClarification,
   AkumaClarificationOption,
@@ -35,6 +52,10 @@ export type {
   AkumaConfirmedDecodeDigests,
   AkumaConfirmedDecodeCheck,
   AkumaConfirmedDecodeWarning,
+  AkumaSuggestConfirmedDecodesRequest,
+  AkumaSuggestConfirmedDecodesResponse,
+  AkumaSuggestedLookupCandidate,
+  AkumaSuggestedInlineCandidate,
   AkumaCheckConfirmedDecodeRequest,
   AkumaCheckConfirmedDecodeCompatibleResponse,
   AkumaCheckConfirmedDecodeRefusedResponse,
@@ -51,6 +72,14 @@ export type {
   AkumaExplainResponse,
   AkumaForeignKey,
   AkumaInteractiveQueryResponse,
+  AkumaTenantPolicyInput,
+  AkumaSourceTenantPolicy,
+  AkumaTenantTokenRequest,
+  AkumaTenantTokenResponse,
+  AkumaListUnansweredQuestionsRequest,
+  AkumaUnansweredQuestion,
+  AkumaUnansweredQuestionsResponse,
+  AkumaTenantScopeReceipt,
   AkumaInteractiveQueryStatus,
   AkumaQueryRequest,
   AkumaQueryResponse,
