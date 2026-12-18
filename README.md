@@ -4,14 +4,17 @@ Official TypeScript/JavaScript SDK for [Kaizen AI Systems](https://www.kaizenais
 
 ## Installation
 
-`@kaizen-ai-systems/sdk` is not yet published to npm, so `npm install @kaizen-ai-systems/sdk` does not
-work today. Build it from source instead, from a checkout of the public
-[`kaizen-ai-systems/sdk-typescript`](https://github.com/kaizen-ai-systems/sdk-typescript)
-repository, then install that local directory into your project.
+```bash
+npm install @kaizen-ai-systems/sdk
+```
 
-The built SDK runs on Node.js 18 or later. Building and testing from source
-requires Node.js 20.19+ on the 20.x line or Node.js 22.12+ (recommended),
-as specified by Vite in `package-lock.json`.
+`@kaizen-ai-systems/sdk` is published on npm and runs on Node.js 18 or later.
+The source is open under the MIT license in the public
+[`kaizen-ai-systems/sdk-typescript`](https://github.com/kaizen-ai-systems/sdk-typescript)
+repository.
+
+To build from source instead, use Node.js 20.19+ on the 20.x line or
+Node.js 22.12+ (recommended), as specified by Vite in `package-lock.json`:
 
 ```bash
 git clone https://github.com/kaizen-ai-systems/sdk-typescript.git
@@ -23,8 +26,19 @@ cd /path/to/your-app
 npm install /path/to/sdk-typescript
 ```
 
-Rebuild with `npm run build` after pulling SDK changes. The package is imported
-as `@kaizen-ai-systems/sdk`.
+Rebuild with `npm run build` after pulling SDK changes. Either way, the package
+is imported as `@kaizen-ai-systems/sdk`.
+
+## Examples
+
+[Setup and run instructions](https://github.com/kaizen-ai-systems/sdk-typescript/blob/main/examples/README.md) cover API keys, expected output and optional writes.
+For database examples, use an internet-reachable, read-only PostgreSQL or MySQL connection such as Neon, Supabase or RDS. Hosted Kaizen rejects `localhost` and `127.0.0.1`.
+
+- [Orders Sample](https://github.com/kaizen-ai-systems/sdk-typescript/blob/main/examples/orders-sample.ts) asks a first question without your own database.
+- [Routing savings audit](https://github.com/kaizen-ai-systems/sdk-typescript/blob/main/examples/routing-savings-audit.ts) compares spend and estimated savings.
+- [Confirmed meanings](https://github.com/kaizen-ai-systems/sdk-typescript/blob/main/examples/confirmed-meanings.ts) previews an inline dictionary before you opt in.
+- [Embedded Kai](https://github.com/kaizen-ai-systems/sdk-typescript/blob/main/examples/embedded-multitenant-nextjs.ts) scopes a backend route to one tenant.
+- [SQL quickstart](https://github.com/kaizen-ai-systems/sdk-typescript/blob/main/examples/quickstart.ts) generates SQL without executing it.
 
 ## Quick Start
 
@@ -42,11 +56,8 @@ const { sql, rows } = await kaizen.akuma.query({
   guardrails: { readOnly: true }
 });
 
-// Enzan: cost summary
-const summary = await kaizen.enzan.summary({
-  window: "24h",
-  groupBy: ["project", "model"]
-});
+// Enzan: spend per model
+const spend = await kaizen.enzan.costsByModel({ window: "7d" });
 
 // Sōzō: Synthetic Data
 const data = await kaizen.sozo.generate({
@@ -161,6 +172,17 @@ process. It exposes only `akuma.query_interactive`. Completed queries can
 include a `tenantScope` receipt. Present no answer for `abstained`. The owner
 report withholds sample prompts for groups containing tenant events.
 
+### Embedded Multi-Tenant Kai (End-to-End)
+
+[`examples/embedded-multitenant-nextjs.ts`](https://github.com/kaizen-ai-systems/sdk-typescript/blob/main/examples/embedded-multitenant-nextjs.ts)
+is a complete backend route for a multi-tenant app. It takes the tenant from
+your server-side session, mints a five-minute `kzt_v1.` token for that tenant
+and queries with a client that holds only that token. It handles `completed`,
+`abstained`, `needs_clarification` and `rejected`, and returns an answer only
+for `completed` with a verified `tenantScope` receipt. It is written for the
+Next.js App Router and Node.js 20+ Web Fetch handlers. Remix and Cloudflare
+Workers need their framework adapter and env bindings.
+
 ### Kai v1: confirmed meanings (PostgreSQL and MySQL 8.0.17+)
 
 Kai lets a source owner confirm what a coded column means using a lookup table
@@ -221,7 +243,10 @@ const answer = await akuma.queryInteractive({
   mode: "sql-and-results", sourceId,
 });
 if (answer.status === "completed") console.log(answer.result?.rows, answer.confirmedSemantics);
-if (answer.status === "abstained") console.log("No answer:", answer.driftedSemantics);
+else if (answer.status === "abstained") console.log("No answer", answer.driftedSemantics);
+else if (answer.status === "needs_clarification") console.log(answer.clarification?.question);
+else if (answer.status === "rejected") console.log("Question rejected.");
+else console.log("Unknown status. No answer shown.");
 
 // List the source's active and drifted confirmed meanings.
 const { active, drifted } = await akuma.listConfirmedDecodes(sourceId);
