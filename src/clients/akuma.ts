@@ -39,6 +39,12 @@ import {
   AkumaCreateSourceRequest,
   AkumaExplainResponse,
   AkumaInteractiveConsumeRequest,
+  AkumaExecuteVerifiedOptions,
+  AkumaMySqlConnectionLike,
+  AkumaMySqlPoolLike,
+  AkumaPgClientLike,
+  AkumaPgPoolLike,
+  AkumaVerifiedExecutor,
   AkumaInteractiveQueryResponse,
   AkumaTenantPolicyInput,
   AkumaSourceTenantPolicy,
@@ -506,8 +512,173 @@ function validTenantScope(value: unknown): boolean {
     (value.mode === "column_ast" || value.mode === "column_ast_and_rls" || value.mode === "schema_per_tenant") &&
     value.rlsArmed === (value.mode === "column_ast_and_rls") &&
     (!value.rlsArmed || value.checker === "sql_parser_pg+db_txn") &&
-    (value.checker === "sql_parser_pg" || value.checker === "sql_parser_pg+db_txn") &&
+    (value.checker === "sql_parser_pg" || value.checker === "sql_parser_pg+db_txn" || value.checker === "sql_parser_mysql") &&
     integerAtLeast(value.scopedTables, 0) && integerAtLeast(value.sharedReferenceTables, 0);
+}
+
+interface MySqlConfig {
+  multipleStatements?: boolean;
+  clientFlags?: number;
+  queryFormat?: unknown;
+}
+
+const MYSQL_MULTI_STATEMENTS = 1 << 16;
+
+// Drivers using the simple query protocol run every statement in the text, so a
+// second one could end the read-only transaction. Refuse any semicolon that is
+// not a single terminator, including one inside a literal.
+function singleStatement(text: string): string {
+  const sql = text.trim().replace(/;$/, "").trim();
+  if (sql === "" || sql.includes(";")) {
+    throw new KaizenError("Expected exactly one SQL statement", undefined, "INVALID_REQUEST");
+  }
+  return sql;
+}
+
+// These modes read valid SQL differently from the checker. ANSI_QUOTES and
+// NO_BACKSLASH_ESCAPES are harmless: checked SQL has neither character.
+const MYSQL_FORBIDDEN_MODE = /ORACLE|PIPES_AS_CONCAT|HIGH_NOT_PRECEDENCE/i;
+
+// Outside string literals and quoted names, verified MySQL SQL has no comment,
+// no other quote and no ||, && or ! except in !=. A backslash changes where a
+// literal ends in some modes.
+function checkMySqlText(sql: string): void {
+  if (sql.includes("\\") || /["#'`]|--|\/\*|\|\||&&|!(?!=)/.test(sql.replace(/'[^']*'|`[A-Za-z0-9_]+`/g, "x"))) {
+    throw new KaizenError("SQL contains a comment, backslash, quote or operator that verified MySQL SQL never has",
+      undefined, "INVALID_REQUEST");
+  }
+}
+
+// Invariants:
+//  1. SET TRANSACTION fails with 1568 inside a transaction, before anything
+//     could commit or roll back the caller's work.
+//  2. The SQL runs unchanged between START TRANSACTION READ ONLY and ROLLBACK.
+//  3. The connection leaves with its own timeout restored, or destroyed.
+async function executeVerifiedMySql<TRow>(
+  sql: string, timeoutMs: number, executor: AkumaVerifiedExecutor<TRow>,
+): Promise<TRow[]> {
+  const invalid = (message: string) => new KaizenError(message, undefined, "INVALID_REQUEST");
+  const checkConfig = (config: MySqlConfig | undefined) => {
+    if (config?.multipleStatements || (Number(config?.clientFlags) & MYSQL_MULTI_STATEMENTS) !== 0) {
+      throw invalid("Refusing a MySQL connection with multipleStatements enabled");
+    }
+    // mysql2 sends the text this function returns, not the SQL it is given.
+    if (typeof config?.queryFormat === "function") {
+      throw invalid("Refusing a MySQL connection with a custom queryFormat");
+    }
+  };
+  let destroyed = false;
+  const run = async (client: AkumaPgClientLike | AkumaMySqlConnectionLike): Promise<TRow[]> => {
+    const conn = client as AkumaMySqlConnectionLike & {
+      promise?: unknown; config?: MySqlConfig; connection?: { config?: MySqlConfig };
+    };
+    // mysql2's callback API has promise(), which returns the usable object.
+    if (typeof conn?.query !== "function" || typeof conn.destroy !== "function" || typeof conn.promise === "function") {
+      throw invalid("Expected a mysql2/promise connection");
+    }
+    checkConfig(conn.config ?? conn.connection?.config);
+    const query = async (text: string): Promise<{ rows: Record<string, unknown>[]; fields: { name: string }[] }> => {
+      // Connection defaults can reshape rows and round large BIGINT values.
+      const reply: unknown = await conn.query({
+        sql: text, values: [], rowsAsArray: false, nestTables: false, supportBigNumbers: true,
+      });
+      if (!Array.isArray(reply)) throw invalid("Expected a mysql2/promise connection");
+      return { rows: reply[0], fields: reply[1] };
+    };
+    const read = async (text: string): Promise<string[]> =>
+      Object.values((await query(text)).rows?.[0] ?? {}).map(String);
+    const destroy = () => {
+      destroyed = true;
+      try {
+        conn.destroy();
+      } catch {
+        // The connection is already unusable.
+      }
+    };
+
+    // Alone, because PostgreSQL also answers it.
+    const [version = ""] = await read("SELECT VERSION()");
+    const mariadb = /mariadb/i.test(version);
+    const [, major, minor] = (/^(?:5\.5\.5-)?(\d+)\.(\d+)/.exec(version) ?? []).map(Number);
+    if (!(mariadb ? major > 10 || (major === 10 && minor >= 6) : major >= 8)) {
+      throw invalid("This reply requires MySQL 8.0 or MariaDB 10.6 or later");
+    }
+    const variable = mariadb ? "max_statement_time" : "max_execution_time";
+    const [sqlMode = "", clientCharset = "", connectionCharset = "", saved = ""] = await read(
+      `SELECT @@session.sql_mode, @@character_set_client, @@character_set_connection, @@session.${variable}`);
+    const [mode] = MYSQL_FORBIDDEN_MODE.exec(sqlMode) ?? [];
+    if (mode) throw invalid(`Refusing a MySQL connection in sql_mode ${mode.toUpperCase()}`);
+    if (/[^\x00-\x7f]/.test(sql) && ![clientCharset, connectionCharset].every(name => /^utf8/i.test(name))) {
+      throw invalid("Non-ASCII SQL requires a utf8mb4 MySQL connection");
+    }
+    // MariaDB counts seconds to the microsecond, MySQL whole milliseconds.
+    if (!(mariadb ? /^\d{1,8}(\.\d{1,6})?$/ : /^\d{1,10}$/).test(saved)) {
+      throw invalid(`Cannot read ${variable} from the MySQL connection`);
+    }
+    const requested = mariadb ? timeoutMs / 1000 : timeoutMs;
+    const limit = Number(saved) > 0 && Number(saved) < requested ? saved : mariadb ? requested.toFixed(3) : timeoutMs;
+
+    try {
+      await query("SET TRANSACTION READ ONLY");
+    } catch (error) {
+      if ((error as { errno?: unknown } | null)?.errno === 1568) {
+        throw invalid("Connection must be idle before executeVerified");
+      }
+      destroy();
+      throw error;
+    }
+    let rows: TRow[] = [];
+    let failure: { error: unknown } | undefined;
+    try {
+      await query("START TRANSACTION READ ONLY");
+      await query(`SET SESSION ${variable} = ${limit}`);
+      const result = await query(sql);
+      if (!Array.isArray(result.rows) || !Array.isArray(result.fields)) {
+        throw new KaizenError("Query returned no result set", undefined, "INVALID_RESPONSE");
+      }
+      if (new Set(result.fields.map(field => field.name)).size !== result.fields.length) {
+        throw new KaizenError("Query returned duplicate column names", undefined, "INVALID_RESPONSE");
+      }
+      rows = result.rows as TRow[];
+    } catch (error) {
+      failure = { error };
+    }
+    try {
+      await query("ROLLBACK");
+      await query(`SET SESSION ${variable} = ${saved}`);
+    } catch (rollbackError) {
+      destroy();
+      if (!failure) throw rollbackError;
+      if (typeof failure.error === "object" && failure.error !== null) {
+        Reflect.defineProperty(failure.error, "rollbackError", { value: rollbackError, configurable: true });
+      }
+    }
+    if (failure) throw failure.error;
+    return rows;
+  };
+
+  if (typeof executor === "function") return executor(run);
+  const pool = (executor ?? {}) as Partial<AkumaMySqlPoolLike> & {
+    promise?: unknown; pool?: { config?: { connectionConfig?: MySqlConfig } };
+  };
+  if (typeof pool.getConnection !== "function") return run(executor as AkumaMySqlConnectionLike);
+  // Without its callback, the callback API's getConnection() throws later, outside this call.
+  if (typeof pool.promise === "function") throw invalid("Expected a mysql2/promise pool");
+  checkConfig(pool.pool?.config?.connectionConfig);
+  const conn = await (executor as AkumaMySqlPoolLike).getConnection();
+  let rows: TRow[];
+  try {
+    rows = await run(conn);
+  } catch (error) {
+    try {
+      if (!destroyed) conn.release?.();
+    } catch {
+      // The query error explains the failure. Keep it.
+    }
+    throw error;
+  }
+  conn.release?.();
+  return rows;
 }
 
 function parseAkumaInteractiveResponse(response: unknown): AkumaInteractiveQueryResponse {
@@ -793,6 +964,96 @@ export class AkumaClient {
   async queryInteractive(req: AkumaInteractiveQueryRequest): Promise<AkumaInteractiveQueryResponse> {
     const response = await this.http.post<unknown>("/v1/akuma/queries/interactive", req);
     return parseAkumaInteractiveResponse(response);
+  }
+
+  /** Execute an unmodified, tenant-scoped API reply on an idle local connection
+   * to PostgreSQL, MySQL or MariaDB. The reply's checker selects the database. */
+  async executeVerified<TRow = Record<string, unknown>>(
+    reply: AkumaInteractiveQueryResponse,
+    executor: AkumaVerifiedExecutor<TRow>,
+    options: AkumaExecuteVerifiedOptions,
+  ): Promise<TRow[]> {
+    const scope = reply?.tenantScope;
+    if (reply?.status !== "completed" || (reply.code !== undefined && reply.code !== "") ||
+        (reply.result?.error !== undefined && reply.result.error !== "") ||
+        !nonEmptyString(reply.result?.sql) || !scope || !validTenantScope(scope) ||
+        (scope.scopedTables === 0 && scope.sharedReferenceTables === 0)) {
+      throw new KaizenError("Expected completed SQL with a verified tenant scope", undefined, "INVALID_REQUEST");
+    }
+    const sql = singleStatement(reply.result.sql);
+    const mysql = scope.checker === "sql_parser_mysql";
+    if (mysql) checkMySqlText(sql);
+    const { tenantId, rlsSetting, timeoutMs = 5000 } = options ?? {};
+    if (!nonEmptyString(tenantId) || tenantId.includes("\0")) {
+      throw new KaizenError("Invalid tenantId", undefined, "INVALID_REQUEST");
+    }
+    if (!integerAtLeast(timeoutMs, 1) || timeoutMs > 300000) {
+      throw new KaizenError("Invalid timeoutMs", undefined, "INVALID_REQUEST");
+    }
+    if (rlsSetting !== undefined && rlsSetting !== "" &&
+        (typeof rlsSetting !== "string" || !/^[a-z_][a-z0-9_]{0,62}\.[a-z_][a-z0-9_]{0,62}$/.test(rlsSetting))) {
+      throw new KaizenError("Invalid rlsSetting", undefined, "INVALID_REQUEST");
+    }
+    if (scope.rlsArmed && !rlsSetting) {
+      throw new KaizenError("rlsSetting is required for a reply verified with RLS", undefined, "INVALID_REQUEST");
+    }
+    if (mysql) {
+      if (rlsSetting) throw new KaizenError("rlsSetting is PostgreSQL only", undefined, "INVALID_REQUEST");
+      return executeVerifiedMySql(sql, timeoutMs, executor);
+    }
+
+    let releaseErr: Error | boolean | undefined;
+    const run = async (client: AkumaPgClientLike): Promise<TRow[]> => {
+      try {
+        await client.query("BEGIN READ ONLY");
+        await client.query("SELECT pg_catalog.set_config('statement_timeout', $1, true)", [timeoutMs + "ms"]);
+        if (rlsSetting) {
+          await client.query("SELECT pg_catalog.set_config($1, $2, true)", [rlsSetting, tenantId]);
+        }
+        const { rows, fields } = await client.query<TRow>(sql);
+        // Row objects keep only the last value of a repeated column name.
+        if (fields && new Set(fields.map(field => field.name)).size !== fields.length) {
+          throw new KaizenError("Query returned duplicate column names", undefined, "INVALID_RESPONSE");
+        }
+        await client.query("COMMIT");
+        return rows;
+      } catch (error) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          // Discard a pooled connection whose transaction state is unknown, and
+          // tell callers who own the connection without replacing their error.
+          releaseErr = rollbackError instanceof Error ? rollbackError : true;
+          if (typeof error === "object" && error !== null) {
+            Reflect.defineProperty(error, "rollbackError", { value: rollbackError, configurable: true });
+          }
+        }
+        throw error;
+      }
+    };
+    if (typeof executor === "function") return executor(client => run(client as AkumaPgClientLike));
+    // pg's Client and PoolClient also expose connect(), but it fails once they
+    // are connected. Of the types with query(), only Pool has totalCount.
+    const target = (executor ?? {}) as Partial<AkumaPgPoolLike & AkumaPgClientLike> & { totalCount?: unknown };
+    const direct = typeof target.query === "function";
+    if (typeof target.connect === "function" && (!direct || typeof target.totalCount === "number")) {
+      const client = await (executor as AkumaPgPoolLike).connect();
+      let rows: TRow[];
+      try {
+        rows = await run(client);
+      } catch (error) {
+        try {
+          client.release?.(releaseErr);
+        } catch {
+          // The query error explains the failure. Keep it.
+        }
+        throw error;
+      }
+      client.release?.();
+      return rows;
+    }
+    if (direct) return run(executor as AkumaPgClientLike);
+    throw new KaizenError("Invalid PostgreSQL executor", undefined, "INVALID_REQUEST");
   }
 
   /** Consume a previously-issued clarification by selecting one of the offered

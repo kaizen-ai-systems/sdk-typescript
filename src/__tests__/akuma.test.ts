@@ -3,7 +3,7 @@ import { AkumaClient } from "../clients/akuma";
 import { isAkumaCheckDataCompatible, isAkumaCheckRefused } from "../index";
 import { KaizenError } from "../core/errors";
 import { HttpClient } from "../core/http";
-import type { AkumaCheckConfirmedDecodeRequest, AkumaConfirmedDecodeTarget, AkumaSource, AkumaSourceAdmissionMode } from "../index";
+import type { AkumaCheckConfirmedDecodeRequest, AkumaConfirmedDecodeTarget, AkumaPgClientLike, AkumaSource, AkumaSourceAdmissionMode } from "../index";
 
 /** Shallow copy of `value` with `key` removed (for "missing required key" cases). */
 const without = <T extends Record<string, unknown>>(value: T, key: keyof T & string): Record<string, unknown> => {
@@ -1605,9 +1605,17 @@ describe("Akuma tenant scoping", () => {
     expect((await interactive({ status: "unmatched", code: "no_match" })).code).toBe("no_match");
     const armed = { ...receipt, mode: "column_ast_and_rls", rlsArmed: true };
     expect((await interactive({ ...completed, tenantScope: armed })).tenantScope).toEqual(armed);
+    const mysql = { ...receipt, checker: "sql_parser_mysql" };
+    for (const mode of ["column_ast", "schema_per_tenant"]) {
+      expect((await interactive({ ...completed, tenantScope: { ...mysql, mode } })).tenantScope).toEqual({ ...mysql, mode });
+    }
     const clarification = { clarificationToken: "t", question: "Which?", expiresAt: now,
       options: [{ id: "1", label: "a" }, { id: "2", label: "b" }] };
     for (const bad of [
+      { ...completed, tenantScope: { ...mysql, rlsArmed: true } },
+      { ...completed, tenantScope: { ...mysql, mode: "column_ast_and_rls" } },
+      { ...completed, tenantScope: { ...mysql, mode: "column_ast_and_rls", rlsArmed: true } },
+      { ...completed, tenantScope: { ...mysql, checker: "sql_parser_mysql+db_txn" } },
       { ...without(completed, "tenantScope"), code: refusal.code },
       { ...completed, code: refusal.code }, { ...completed, code: "other" },
       { ...completed, tenantScope: { ...armed, rlsArmed: false } },
@@ -1662,5 +1670,336 @@ describe("owner source operations", () => {
     await client.deleteAlert("src", "a");
     await expect(client.deleteAlert("src", "..")).rejects.toBeInstanceOf(KaizenError);
     expect(deleteNoContent.mock.calls).toEqual([[base + "/curation/c"], [base + "/saved-queries/q"], [base + "/alerts/a"]]);
+  });
+});
+
+describe("executeVerified", () => {
+  const kai = new AkumaClient({} as HttpClient);
+  const sql = "SELECT 1 AS id";
+  const scope = {
+    mode: "column_ast", checker: "sql_parser_pg", verified: true,
+    rlsArmed: false, scopedTables: 1, sharedReferenceTables: 0,
+  } as const;
+  // One terminator and outer whitespace are dropped before execution.
+  const reply = { status: "completed", result: { sql: ` ${sql} ;\n` }, tenantScope: scope } as const;
+  const tenantId = "  tenant'  ";
+  const timeout = "SELECT pg_catalog.set_config('statement_timeout', $1, true)";
+  const rls = "SELECT pg_catalog.set_config($1, $2, true)";
+
+  for (const kind of ["pool", "direct", "callback"]) {
+    for (const setting of [undefined, "app.tenant"]) {
+      it(kind + " with setting " + setting, async () => {
+        const query = vi.fn().mockResolvedValue({ rows: [{ id: 1 }] });
+        const client = { query, release: vi.fn() };
+        const connect = vi.fn().mockResolvedValue(client);
+        const options = { tenantId, rlsSetting: setting, timeoutMs: setting ? 1234 : undefined };
+        const rows = await kai.executeVerified(reply,
+          kind === "pool" ? { connect } : kind === "direct" ? { query } : run => run(client), options);
+        expect(rows).toEqual([{ id: 1 }]);
+        expect(query.mock.calls).toEqual([
+          ["BEGIN READ ONLY"], [timeout, [setting ? "1234ms" : "5000ms"]],
+          ...(setting ? [[rls, [setting, tenantId]]] : []), [sql], ["COMMIT"],
+        ]);
+        expect(client.release).toHaveBeenCalledTimes(kind === "pool" ? 1 : 0);
+      });
+    }
+  }
+
+  // Shapes of node-postgres objects: all three expose query() and connect().
+  it("runs directly on a connected pg.Client", async () => {
+    const query = vi.fn().mockResolvedValue({ rows: [{ id: 1 }], fields: [{ name: "id" }] });
+    const connect = vi.fn().mockRejectedValue(new Error("Client has already been connected. You cannot reuse a client."));
+    expect(await kai.executeVerified(reply, { query, connect }, { tenantId })).toEqual([{ id: 1 }]);
+    expect(connect).not.toHaveBeenCalled();
+    expect(query.mock.calls.map(call => call[0])).toEqual(["BEGIN READ ONLY", timeout, sql, "COMMIT"]);
+  });
+
+  it("leaves a checked-out pool client under caller ownership", async () => {
+    const client = {
+      query: vi.fn().mockResolvedValue({ rows: [] }), release: vi.fn(),
+      connect: vi.fn().mockRejectedValue(new Error("Client has already been connected. You cannot reuse a client.")),
+    };
+    await kai.executeVerified(reply, client, { tenantId });
+    expect(client.connect).not.toHaveBeenCalled();
+    expect(client.release).not.toHaveBeenCalled();
+    expect(client.query).toHaveBeenLastCalledWith("COMMIT");
+  });
+
+  it("checks out one client from a pg.Pool", async () => {
+    const client = { query: vi.fn().mockResolvedValue({ rows: [{ id: 1 }] }), release: vi.fn() };
+    const pool = { query: vi.fn(), connect: vi.fn().mockResolvedValue(client), totalCount: 1 };
+    expect(await kai.executeVerified(reply, pool, { tenantId })).toEqual([{ id: 1 }]);
+    expect(pool.connect).toHaveBeenCalledTimes(1);
+    expect(pool.query).not.toHaveBeenCalled();
+    expect(client.query).toHaveBeenCalledTimes(4);
+    expect(client.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses duplicate result columns and rolls back", async () => {
+    const query = vi.fn().mockResolvedValue({
+      rows: [{ id: 2, total: 1 }], fields: [{ name: "id" }, { name: "total" }, { name: "id" }],
+    });
+    await expect(kai.executeVerified(reply, { query }, { tenantId }))
+      .rejects.toMatchObject({ code: "INVALID_RESPONSE", name: "KaizenError" });
+    expect(query).toHaveBeenLastCalledWith("ROLLBACK");
+    expect(query).not.toHaveBeenCalledWith("COMMIT");
+  });
+
+  it("requires rlsSetting for a reply verified with RLS", async () => {
+    const armed = { ...reply, tenantScope: {
+      ...scope, mode: "column_ast_and_rls", checker: "sql_parser_pg+db_txn", rlsArmed: true,
+    } } as const;
+    const query = vi.fn().mockResolvedValue({ rows: [] });
+    for (const rlsSetting of [undefined, ""]) {
+      await expect(kai.executeVerified(armed, { query }, { tenantId, rlsSetting }))
+        .rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    }
+    expect(query).not.toHaveBeenCalled();
+    await kai.executeVerified(armed, { query }, { tenantId, rlsSetting: "app.tenant" });
+    expect(query).toHaveBeenCalledWith(rls, ["app.tenant", tenantId]);
+  });
+
+  it("reports a release failure only after success", async () => {
+    const error = new Error("query failed");
+    const releaseError = new Error("release failed");
+    const release = vi.fn(() => { throw releaseError; });
+    const pool = (query: AkumaPgClientLike["query"]) => ({ connect: async () => ({ query, release }) });
+    await expect(kai.executeVerified(reply, pool(vi.fn().mockResolvedValue({ rows: [] })), { tenantId }))
+      .rejects.toBe(releaseError);
+    await expect(kai.executeVerified(reply, pool(vi.fn().mockRejectedValue(error)), { tenantId }))
+      .rejects.toBe(error);
+    expect(release).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows RLS for a schema-scoped reply with shared tables only", async () => {
+    const query = vi.fn().mockResolvedValue({ rows: [] });
+    await kai.executeVerified({ ...reply, tenantScope: {
+      ...scope, mode: "schema_per_tenant", scopedTables: 0, sharedReferenceTables: 1,
+    } }, { query }, { tenantId, timeoutMs: 300000, rlsSetting: "app.tenant" });
+    expect(query).toHaveBeenCalledWith(rls, ["app.tenant", tenantId]);
+    expect(query).toHaveBeenCalledWith(timeout, ["300000ms"]);
+  });
+
+  it.each([false, true])("preserves the query error if rollback fails (%s)", async (fail) => {
+    const error = new Error("query failed");
+    const rollback = new Error("rollback failed");
+    const query = vi.fn(async (text: string) => {
+      if (text === sql) throw error;
+      if (fail && text === "ROLLBACK") throw rollback;
+      return { rows: [] };
+    });
+    const release = vi.fn();
+    await expect(kai.executeVerified(reply, { connect: async () => ({ query, release }) },
+      { tenantId })).rejects.toBe(error);
+    expect(query.mock.calls).toEqual([["BEGIN READ ONLY"], [timeout, ["5000ms"]], [sql], ["ROLLBACK"]]);
+    expect(release).toHaveBeenCalledExactlyOnceWith(fail ? rollback : undefined);
+    expect((error as Error & { rollbackError?: unknown }).rollbackError).toBe(fail ? rollback : undefined);
+  });
+
+  it("refuses malformed replies and options before acquiring a connection", async () => {
+    const connect = vi.fn();
+    const refuse = async (r: unknown, options: unknown = { tenantId }) => {
+      await expect(kai.executeVerified(r as typeof reply, { connect }, options as { tenantId: string }))
+        .rejects.toMatchObject({ code: "INVALID_REQUEST", name: "KaizenError" });
+    };
+    await refuse(null);
+    for (const status of ["abstained", "needs_clarification", "rejected", "unknown"]) {
+      await refuse({ ...reply, status });
+    }
+    for (const patch of [{ verified: false }, { verified: 1 }, { mode: "unknown" }, { checker: "x" },
+      { rlsArmed: true }, { mode: "column_ast_and_rls" }, { scopedTables: 0 }, { scopedTables: -1 },
+      { scopedTables: 1.5 }, { sharedReferenceTables: -1 }, { sharedReferenceTables: 0.2 }]) {
+      await refuse({ ...reply, tenantScope: { ...scope, ...patch } });
+    }
+    await refuse({ ...reply, tenantScope: undefined });
+    await refuse({ ...reply, code: "bad" });
+    for (const result of [undefined, { sql: "" }, { sql: " " }, { sql: 1 }, { sql, error: "bad" },
+      { sql: ";" }, { sql: sql + ";;" }, { sql: sql + "; ;" }, { sql: "COMMIT; DELETE FROM invoices" },
+      { sql: "COMMIT; DELETE FROM invoices;" }, { sql: "SELECT ';' AS id" }]) {
+      await refuse({ ...reply, result });
+    }
+    for (const tenantId of ["", "  ", "a\0b", null, 1]) await refuse(reply, { tenantId });
+    for (const timeoutMs of [0, -1, NaN, Infinity, 1.5, 300001, null]) await refuse(reply, { tenantId, timeoutMs });
+    for (const rlsSetting of ["app.t';--", "t", "A.b", "a." + "x".repeat(64), "app.t\n"]) {
+      await refuse(reply, { tenantId, rlsSetting });
+    }
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  describe("on MySQL and MariaDB", () => {
+    const sql = "SELECT i.id FROM `billing`.`invoices` i WHERE i.tenant_id = CAST('a--b#\"@x' AS BINARY)";
+    const mysqlScope = { ...scope, checker: "sql_parser_mysql" } as const;
+    const reply = { status: "completed", result: { sql: ` ${sql} ;\n` }, tenantScope: mysqlScope } as const;
+    const tenantId = "a--b";
+    const servers = {
+      mysql: { version: "8.0.46", saved: 0, name: "max_execution_time", limit: "5000", off: "0" },
+      mariadb: { version: "11.4.14-MariaDB-log", saved: 0, name: "max_statement_time", limit: "5.000", off: "0" },
+    };
+    const rows = [{ id: 1 }];
+    // A mysql2/promise connection that answers by statement text.
+    const connect = (server: { version: unknown; saved: unknown; mode?: string; charset?: string; connection?: string },
+      replies: Record<string, unknown> = {}) => {
+      const conn = {
+        config: {} as Record<string, unknown>, destroy: vi.fn(), release: vi.fn(),
+        query: vi.fn(async ({ sql: text }: { sql: string }): Promise<[unknown, unknown]> => {
+          if (text in replies) {
+            if (replies[text] instanceof Error) throw replies[text];
+            return replies[text] as [unknown, unknown];
+          }
+          if (text === "SELECT VERSION()") return [[{ "VERSION()": server.version }], []];
+          if (text.startsWith("SELECT @@")) {
+            const client = server.charset ?? "utf8mb4";
+            return [[{ mode: server.mode ?? "ANSI_QUOTES,IGNORE_SPACE,NO_BACKSLASH_ESCAPES", client,
+              connection: server.connection ?? client, saved: server.saved }], []];
+          }
+          return text === sql ? [rows, [{ name: "id" }]] : [{ affectedRows: 0 }, undefined];
+        }),
+      };
+      return { conn, texts: () => conn.query.mock.calls.map(([options]) => options.sql) };
+    };
+    const failure = (message: string, errno?: number) => Object.assign(new Error(message), { errno });
+    const sequence = (name: string, limit: string, restored: string) => [
+      "SELECT VERSION()", `SELECT @@session.sql_mode, @@character_set_client, @@character_set_connection, @@session.${name}`,
+      "SET TRANSACTION READ ONLY", "START TRANSACTION READ ONLY", `SET SESSION ${name} = ${limit}`,
+      sql, "ROLLBACK", `SET SESSION ${name} = ${restored}`,
+    ];
+
+    for (const [flavor, server] of Object.entries(servers)) {
+      for (const kind of ["pool", "direct", "callback"]) {
+        it(`${flavor} ${kind}`, async () => {
+          const { conn, texts } = connect(server);
+          const getConnection = vi.fn().mockResolvedValue(conn);
+          expect(await kai.executeVerified(reply,
+            kind === "pool" ? { getConnection, query: vi.fn(), destroy: vi.fn() } as never : kind === "direct" ? conn : run => run(conn),
+            { tenantId, rlsSetting: kind === "pool" ? "" : undefined })).toEqual(rows);
+          expect(texts()).toEqual(sequence(server.name, server.limit, server.off));
+          for (const call of conn.query.mock.calls) {
+            expect(call).toEqual([{
+              sql: call[0].sql, values: [], rowsAsArray: false, nestTables: false, supportBigNumbers: true,
+            }]);
+          }
+          expect(conn.release).toHaveBeenCalledTimes(kind === "pool" ? 1 : 0);
+          expect(conn.destroy).not.toHaveBeenCalled();
+        });
+      }
+    }
+
+    it.each([
+      ["8.4.3", 900, 1234, "900"], ["8.0.mysql_aurora.3.08.0", 60000, 1234, "1234"], ["9.1.0", "1500", 1500, "1500"],
+      ["10.6.20-MariaDB", 0.000001, 1234, "0.000001"], ["5.5.5-10.11.6-MariaDB", 30, 1234, "1.234"],
+      ["10.11.6-MariaDB", "2.500000", 60000, "2.500000"], ["12.0.2-MariaDB", 0, 1, "0.001"],
+    ])("%s with timeout %s keeps the stricter limit and restores its own", async (version, saved, timeoutMs, limit) => {
+      const { conn, texts } = connect({ version, saved });
+      await kai.executeVerified(reply, conn, { tenantId, timeoutMs });
+      const name = version.includes("MariaDB") ? "max_statement_time" : "max_execution_time";
+      expect(texts()).toEqual(sequence(name, limit, String(saved)));
+    });
+
+    it("refuses the wrong server, session or driver before opening a transaction", async () => {
+      const setup = (text: string) => !text.startsWith("SELECT VERSION") && !text.startsWith("SELECT @@");
+      for (const server of [
+        ...["5.7.44", "10.5.27-MariaDB", "PostgreSQL 16.4 on aarch64", "", null].map(version => ({ version, saved: 0 })),
+        ...["-1", "0.5", "1e3", "", null, "0; DROP TABLE t", "99999999999"].map(saved => ({ version: "8.0.46", saved })),
+        ...["-1", "1e-7", ".5", "", null, "0.0000001"].map(saved => ({ version: "11.4.14-MariaDB", saved })),
+        ...["ANSI_QUOTES,ORACLE,NO_KEY_OPTIONS", "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI", "high_not_precedence"]
+          .map(mode => ({ version: "11.4.14-MariaDB", saved: 0, mode })),
+      ]) {
+        const { conn, texts } = connect(server);
+        await expect(kai.executeVerified(reply, { getConnection: async () => conn }, { tenantId }))
+          .rejects.toMatchObject({ code: "INVALID_REQUEST" });
+        expect(texts().filter(setup)).toEqual([]);
+        expect(conn.release).toHaveBeenCalledTimes(1);
+        expect(conn.destroy).not.toHaveBeenCalled();
+      }
+      const accented = { ...reply, result: { sql: "SELECT id FROM t WHERE name = 'é'" } };
+      for (const [charset, connection] of [["latin1", "latin1"], ["latin1", "utf8mb4"], ["utf8mb4", "latin1"]]) {
+        const latin = connect({ version: "8.0.46", saved: 0, charset, connection });
+        await expect(kai.executeVerified(accented, latin.conn, { tenantId })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+        expect(latin.texts().filter(setup)).toEqual([]);
+      }
+      // Inside a literal, only the character set matters. != is not negation.
+      const text = "SELECT id FROM t WHERE name != 'é || && !'";
+      const utf8 = connect({ version: "8.0.46", saved: 0 }, { [text]: [rows, [{ name: "id" }]] });
+      expect(await kai.executeVerified({ ...reply, result: { sql: text } }, utf8.conn, { tenantId })).toEqual(rows);
+
+      const { conn } = connect(servers.mysql);
+      const getConnection = vi.fn();
+      for (const executor of [
+        null, {}, { query: conn.query }, { destroy: conn.destroy }, { connect: getConnection, query: conn.query },
+        { ...conn, promise: () => conn }, { getConnection, promise: () => conn },
+        { ...conn, config: { multipleStatements: true } }, { ...conn, config: { clientFlags: 1 << 16 } },
+        { ...conn, config: undefined, connection: { config: { multipleStatements: true } } },
+        { ...conn, config: { queryFormat: (text: string) => text } },
+        { ...conn, config: undefined, connection: { config: { queryFormat: () => "SELECT 1" } } },
+        ...[{ multipleStatements: true }, { clientFlags: 1 << 16 }, { queryFormat: () => "SELECT 1" }]
+          .map(connectionConfig => ({ getConnection, pool: { config: { connectionConfig } } })),
+      ]) {
+        await expect(kai.executeVerified(reply, executor as never, { tenantId }))
+          .rejects.toMatchObject({ code: "INVALID_REQUEST", name: "KaizenError" });
+      }
+      expect(getConnection).not.toHaveBeenCalled();
+      expect(conn.query).not.toHaveBeenCalled();
+    });
+
+    it("leaves a caller's open transaction untouched", async () => {
+      const { conn, texts } = connect(servers.mysql, { "SET TRANSACTION READ ONLY": failure("in progress", 1568) });
+      await expect(kai.executeVerified(reply, conn, { tenantId })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+      expect(texts().at(-1)).toBe("SET TRANSACTION READ ONLY");
+      expect(conn.destroy).not.toHaveBeenCalled();
+    });
+
+    it("destroys a connection in an unknown state and keeps the first error", async () => {
+      const error = failure("query failed", 3024);
+      const cleanup = failure("cleanup failed");
+      const restore = "SET SESSION max_execution_time = 0";
+      const cases: [Record<string, unknown>, Error, unknown, boolean][] = [
+        [{ [sql]: error }, error, undefined, false],
+        [{ "START TRANSACTION READ ONLY": error }, error, undefined, false],
+        [{ "SET SESSION max_execution_time = 5000": error }, error, undefined, false],
+        [{ "SET TRANSACTION READ ONLY": error }, error, undefined, true],
+        [{ [sql]: error, ROLLBACK: cleanup }, error, cleanup, true],
+        [{ [sql]: error, [restore]: cleanup }, error, cleanup, true],
+        [{ ROLLBACK: cleanup }, cleanup, undefined, true],
+        [{ [restore]: cleanup }, cleanup, undefined, true],
+      ];
+      for (const [replies, want, rollbackError, destroyed] of cases) {
+        Reflect.deleteProperty(error, "rollbackError");
+        const { conn, texts } = connect(servers.mysql, replies);
+        conn.destroy.mockImplementation(() => { throw new Error("destroy failed"); });
+        await expect(kai.executeVerified(reply, { getConnection: async () => conn }, { tenantId })).rejects.toBe(want);
+        expect((want as { rollbackError?: unknown }).rollbackError).toBe(rollbackError);
+        expect(conn.destroy).toHaveBeenCalledTimes(destroyed ? 1 : 0);
+        expect(conn.release).toHaveBeenCalledTimes(destroyed ? 0 : 1);
+        if (!destroyed) expect(texts().slice(-2)).toEqual(["ROLLBACK", restore]);
+      }
+    });
+
+    it("refuses duplicate columns and missing result sets", async () => {
+      for (const result of [[[{ id: 2 }], [{ name: "id" }, { name: "id" }]], [{ affectedRows: 0 }, undefined]]) {
+        const { conn, texts } = connect(servers.mariadb, { [sql]: result });
+        await expect(kai.executeVerified(reply, conn, { tenantId })).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+        expect(texts().slice(-2)).toEqual(["ROLLBACK", "SET SESSION max_statement_time = 0"]);
+        expect(conn.destroy).not.toHaveBeenCalled();
+      }
+    });
+
+    it("refuses other SQL text, receipts and an RLS setting before any I/O", async () => {
+      const getConnection = vi.fn();
+      const refuse = (r: unknown, options: object = {}) =>
+        expect(kai.executeVerified(r as typeof reply, { getConnection }, { tenantId, ...options }))
+          .rejects.toMatchObject({ code: "INVALID_REQUEST", name: "KaizenError" });
+      for (const text of ["SELECT 1 -- x", "SELECT 1 # x", "SELECT /*! 1 */ 1", "SELECT 1 /*M! + 1 */", "SELECT \"a\"",
+        "SELECT 'a\\' AS id", "SELECT 'a", "SELECT `a", "SELECT `a#b`", "SELECT 1; SELECT 2", "SELECT ';'", "SELECT 1;;",
+        "SELECT 1 || 2", "SELECT 1 && 2", "SELECT !1", "SELECT 1 !", "SELECT 1 ! = 2"]) {
+        await refuse({ ...reply, result: { sql: text } });
+      }
+      for (const patch of [{ rlsArmed: true }, { mode: "column_ast_and_rls", rlsArmed: true },
+        { checker: "sql_parser_mysql+db_txn" }, { scopedTables: 0 }]) {
+        await refuse({ ...reply, tenantScope: { ...mysqlScope, ...patch } });
+      }
+      for (const rlsSetting of ["app.tenant", " ", null]) await refuse(reply, { rlsSetting });
+      for (const options of [{ tenantId: " " }, { timeoutMs: 0 }, { timeoutMs: 300001 }]) await refuse(reply, options);
+      expect(getConnection).not.toHaveBeenCalled();
+    });
   });
 });

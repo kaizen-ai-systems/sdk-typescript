@@ -171,8 +171,53 @@ export interface AkumaTenantScopeReceipt {
   scopedTables: number;
   sharedReferenceTables: number;
   rlsArmed: boolean;
-  checker: "sql_parser_pg" | "sql_parser_pg+db_txn";
+  checker: "sql_parser_pg" | "sql_parser_pg+db_txn" | "sql_parser_mysql";
 }
+
+export interface AkumaExecuteVerifiedOptions {
+  tenantId: string;
+  /** PostgreSQL only. MySQL and MariaDB have no row-level security. */
+  rlsSetting?: string;
+  timeoutMs?: number;
+}
+
+export interface AkumaPgQueryResultLike<TRow = Record<string, unknown>> {
+  rows: TRow[];
+  /** Column metadata, used to refuse results with duplicate column names. */
+  fields?: ReadonlyArray<{ name: string }>;
+}
+
+export interface AkumaPgClientLike {
+  query<TRow = Record<string, unknown>>(
+    text: string, values?: readonly unknown[],
+  ): Promise<AkumaPgQueryResultLike<TRow>>;
+  release?: (err?: Error | boolean) => void;
+}
+
+export interface AkumaPgPoolLike {
+  connect(): Promise<AkumaPgClientLike>;
+}
+
+/** The part of a mysql2/promise connection the runner uses. */
+export interface AkumaMySqlConnectionLike {
+  query(options: {
+    sql: string; values: unknown[]; rowsAsArray: boolean; nestTables: boolean; supportBigNumbers: boolean;
+  }): Promise<[unknown, unknown]>;
+  /** Closes the connection for good. A pool must not reuse it. */
+  destroy(): void;
+  release?: () => void;
+}
+
+export interface AkumaMySqlPoolLike {
+  getConnection(): Promise<AkumaMySqlConnectionLike>;
+}
+
+export type AkumaVerifiedTxRunner<TRow = Record<string, unknown>> =
+  (run: (client: AkumaPgClientLike | AkumaMySqlConnectionLike) => Promise<TRow[]>) => Promise<TRow[]>;
+
+/** The database must match the reply: PostgreSQL, or MySQL and MariaDB for the checker sql_parser_mysql. */
+export type AkumaVerifiedExecutor<TRow = Record<string, unknown>> =
+  AkumaPgPoolLike | AkumaPgClientLike | AkumaMySqlPoolLike | AkumaMySqlConnectionLike | AkumaVerifiedTxRunner<TRow>;
 
 export interface AkumaInteractiveQueryResponse {
   tenantScope?: AkumaTenantScopeReceipt;

@@ -40,6 +40,6 @@ Orders Sample creates or reopens a read-only source. Choose a number if Kai asks
 
 Review the mapping and warnings. Only if the labels match your data, run `CONFIRM_DECODE=true node examples/confirmed-meanings.ts` to save them. The sample database uses different labels.
 
-For [embedded Kai](embedded-multitenant-nextjs.ts), [set a PostgreSQL tenant policy](../README.md#tenant-scoping-postgresql-only-and-unanswered-questions), copy the file to `app/api/ask-kai/route.ts` and implement the session lookup. Until then, POST returns 401. Only `completed` with a verified `tenantScope` receipt carries an answer. Send JSON such as `{"prompt":"How many orders?"}` from a signed-in session.
+For [embedded Kai](embedded-multitenant-nextjs.ts), [set a PostgreSQL tenant policy](../README.md#tenant-scoping-and-unanswered-questions), copy the file to `app/api/ask-kai/route.ts` and implement the session lookup. Until then, POST returns 401. Only `completed` with a verified `tenantScope` receipt carries an answer. Send JSON such as `{"prompt":"How many orders?"}` from a signed-in session.
 
 For 403 or 404, check ownership and feature availability. A 503 when opening Orders Sample can mean the sample database is unavailable.
