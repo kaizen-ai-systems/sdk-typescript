@@ -147,6 +147,8 @@ await akuma.deleteSource(createdSourceId);
 provenance and Kai confirmed meanings, and branch on `status`: `completed`,
 `needs_clarification` (answer with `consumeClarification`), `rejected`, or
 `abstained`. Treat any other status as not completed.
+A tenant token answers a clarification in another way, described below under
+"Clarifications".
 
 ### Tenant scoping and unanswered questions
 
@@ -170,9 +172,147 @@ console.log(issued.expiresAt, report.totalUnanswered);
 
 Use `getTenantPolicy` to read the policy and `deleteTenantPolicy` to remove it.
 Pass `issued.token` (a `kzt_v1.` token) as `KAIZEN_API_KEY` to the tenant's MCP
-process. It exposes only `akuma.query_interactive`. Completed queries can
-include a `tenantScope` receipt. Present no answer for `abstained`. The owner
-report withholds sample prompts for groups containing tenant events.
+process. It exposes `akuma.query_interactive` and `akuma.verify_tenant_sql`.
+Completed queries can include a `tenantScope` receipt. Present no answer for
+`abstained`. The owner report withholds sample prompts for groups containing
+tenant events.
+
+### Tables with another tenant column
+
+Set `tableScopes` when some tables name the tenant differently from the policy's
+`tenantColumn`. Every table it names must also be in `allowedTables`. The server must
+have table scopes turned on, and the source needs schema evidence for each allowed
+table: sync a connected PostgreSQL source again, or upload a schema with
+`keyEvidence: 1` and `facts` on its tables and columns.
+
+```typescript
+import type { AkumaTenantPolicyInput } from "@kaizen-ai-systems/sdk";
+
+const policy: AkumaTenantPolicyInput = {
+  mode: "column_scope", tenantColumn: "org_id", tenantValueType: "text",
+  allowedTables: ["public.orders", "public.ledger"],
+  tableScopes: { "public.ledger": { tenantColumn: "owner_id" } },
+};
+await akuma.validateTenantPolicy(sourceId, policy);
+await akuma.upsertTenantPolicy(sourceId, policy);
+```
+
+- `validateTenantPolicy` makes every check of `upsertTenantPolicy`
+  and stores nothing, so tokens stay valid. Validation errors in a policy with
+  `tableScopes` return HTTP 400 with `code: tenant_policy_invalid` and a `problems`
+  list, which the error keeps in `data`. Other rejected requests, such as an
+  invalid policy without `tableScopes`, unavailable table scopes or a policy that
+  omits stored `tableScopes`, can return a different error or HTTP 409.
+- An undefined `tableScopes` is left out of the request. When the stored policy has
+  scopes, the API then returns HTTP 409 with `code:
+  tenant_policy_table_scopes_required` and changes nothing. Send back what
+  `getTenantPolicy` returned to keep them, or `{}` to remove them.
+- `warnings` on a policy names the tables that the present schema no longer
+  supports. Queries on them are refused, and the other tables keep working.
+- `via` takes the tenant from a parent table:
+  `{ via: { column: "order_id", parent: "public.orders", parentKey: "id" } }`.
+  A server that does not accept `via` refuses the policy with the problem
+  `table_scope_via_unavailable`. One that accepts no table scopes refuses every
+  table scope with the problem `table_scopes_unavailable`.
+  While a policy has a `via`, a query whose totals the source's keys do not prove
+  returns the status `abstained` with the code `AKUMA_CODE_JOIN_FANOUT_UNPROVEN`.
+
+### Safe updates, earlier versions and drafts
+
+Pass the revision that you read, and a change that somebody else made in the meantime is
+not overwritten. The API then returns HTTP 409 with `code: tenant_policy_conflict`:
+
+```typescript
+const current = await akuma.getTenantPolicy(sourceId);
+await akuma.upsertTenantPolicy(
+  sourceId,
+  { ...current, allowedTables: [...current.allowedTables, "public.invoices"] },
+  { expectedRevision: current.policyRevision },
+);
+```
+
+Pass `expectedRevision: 0` for a source that has no policy yet. A server without this check
+returns HTTP 400. Do not send the policy again without the revision.
+
+The next methods need a server with policy history turned on, and return HTTP 404 without it.
+
+```typescript
+const { versions } = await akuma.listTenantPolicyVersions(sourceId);
+const [live, earlier] = versions;
+console.log((await akuma.diffTenantPolicyVersions(sourceId, "live", earlier.policyRevision)).changes);
+
+const restored = await akuma.restoreTenantPolicyVersion(sourceId, earlier.policyRevision, {
+  expectedPolicyRevision: live.policyRevision,
+  expectedContractRevision: 0, // the source has no reporting contract
+});
+console.log(restored.policyRevision, restored.warnings);
+```
+
+- `setTenantPolicyDraft` stores a proposed policy without changing the live one. Read its
+  `problems`, and make it live with `activateTenantPolicyDraft`.
+- A restore and an activation save a policy with a new revision, so mint new tenant tokens.
+
+### Try a tenant policy on your own checks
+
+`replayPolicy` runs a list of SQL statements against a policy and says which ones would
+verify. No SQL runs on any database, and nothing is stored. The server must have policy
+replay turned on, and the client needs the source owner's key.
+
+```typescript
+const report = await akuma.replayPolicy(sourceId, {
+  target: { kind: "candidate", policy },
+  baseline: "live",
+  cases: { kind: "inline", items: [
+    {
+      id: "own-orders", tenant: { tenantValue: "org_test" },
+      sql: "SELECT o.id FROM public.orders o WHERE o.org_id = 'org_test' LIMIT 5",
+      expect: { outcome: "verified" },
+    },
+    {
+      id: "no-tenant-filter", tenant: { tenantValue: "org_test" },
+      sql: "SELECT o.id FROM public.orders o LIMIT 5",
+      expect: { outcome: "not_verified" },
+    },
+  ] },
+});
+if (report.summary.state !== "passed") {
+  throw new Error(`${report.summary.failed} of ${report.summary.total} checks failed`);
+}
+```
+
+- A returned report does not mean that the checks passed. Only the state `passed` does.
+- `target: { kind: "live" }` checks the stored policy. `baseline: "live"` compares every
+  check with the stored policy. A candidate keeps the source's reporting contract unless
+  you set `reportingContract`, and `null` is none.
+- The SQL is sent to Kaizen as it is, so use a test tenant and test values.
+- By default the report repeats none of your SQL, names or ids, and `ordinal` is the
+  position of a check. `detail: "full"` returns them too.
+- `evaluatePolicyReplay` takes the dialect, the tables and the policy in the request
+  instead of a source. `getPolicyReplayEngine` says which engine runs the checks.
+- The target kinds `draft` (with `draftId`), `revision` and `restore_preview` (both with
+  `policyRevision`) check a stored policy, when the server has policy history turned on.
+- A report is not a receipt, and no runner accepts it. A check that passed does not
+  authorize its SQL to run. That takes a proof from `verifyTenantSql`, and the hosted API
+  does not support SQL verification yet.
+
+A server with saved checks turned on can keep up to 200 of them with a source. The kind
+`saved` then runs those that are enabled.
+
+```typescript
+await akuma.savePolicyTestCase(sourceId, {
+  caseKey: "no-tenant-filter", origin: "manual", tenant: { tenantValue: "org_test" },
+  sql: "SELECT o.id FROM public.orders o LIMIT 5",
+  expect: { outcome: "not_verified" },
+  testDataAttested: true,
+});
+const saved = await akuma.replayPolicy(sourceId, { target: { kind: "live" }, cases: { kind: "saved" } });
+```
+
+- Kaizen stores the SQL, the title, the tenant and the expectation as readable text. With
+  `testDataAttested: true` you say that all of it is test data. Nothing is sent without it.
+- A `caseKey` that is saved already is replaced. `listPolicyTestCases`, `getPolicyTestCase`,
+  `updatePolicyTestCase`, `deletePolicyTestCase` and `deleteAllPolicyTestCases` do the rest.
+- Without an enabled check the state is `empty`, not `passed`.
 
 ### Run Kai behind your VPC
 
@@ -191,7 +331,9 @@ const rows = await kai.executeVerified(reply, vpcPool, {
 
 Pass a pg pool, an idle query client, or a callback that gives the runner a
 single idle client for the entire transaction. The runner releases clients
-it acquires from a pool. Your callback owns any connection it supplies.
+it acquires from a pool. Your callback owns any connection it supplies. It must
+return the rows the runner gives it, so change rows only after the runner
+returns. If it catches the runner's error, the runner still throws that error.
 
 The runner requires completed SQL with a verified tenant receipt. It runs
 locally in a read-only transaction with a five-second default statement
@@ -203,6 +345,164 @@ The runner refuses SQL with any semicolon except one at the end, even inside
 a quoted string, and results with duplicate column names. If the receipt
 reports `rlsArmed`, the RLS setting is required. If a rollback fails, the
 original error carries the cause as `rollbackError`.
+
+**Row caps and truncation.** A reply returns at most `maxRows` rows, up to 1,000 unless you export. Use
+`executeVerifiedResult` to learn whether the rows are complete. It takes the same
+arguments as `executeVerified`.
+
+```typescript
+const reply = await kai.queryInteractive({
+  dialect: "postgres", prompt, mode: "sql-only", execution: { rowProbe: true },
+});
+const { rows, rowCap, truncation, truncated } = await kai.executeVerifiedResult(
+  reply, vpcPool, { tenantId: sessionTenantId },
+);
+```
+
+| Truncation | Meaning |
+| --- | --- |
+| `none` | Every row was returned. |
+| `exact` | More rows exist and were left out. Needs the row probe. |
+| `possible` | The cap was reached. More rows may exist. |
+| `limit_reached` | The query's own limit, below the cap, was reached. |
+| `unknown` | The reply does not state its row cap, because it comes from an older server. |
+
+The row probe is optional. It fetches one row past the cap, so the runner knows
+when rows were left out. SDK 0.26.0 and older refuse a reply that uses it, so
+upgrade every runner first. `executeVerified` returns only rows, so it throws
+`KaizenResultTruncatedError` (`RESULT_TRUNCATED`) when more rows are known to exist.
+
+**Scope summary.** A completed reply has a `scopeSummary`: which tables the SQL reads, which
+of them are limited to the tenant, and the row limit. For simple queries it also lists
+the filters, grouping and sorting. Its `detail` is `full`, `partial` or `minimal`, and
+it says when something was left out. The API derives it from the SQL, not from a model.
+Show it as plain text. Never treat it as markup or pass it to a model as instructions.
+
+**Not on the hosted API yet.** The six sections below, from "Verify SQL you already have"
+through "Tenant time zones (PostgreSQL)", describe capabilities unavailable at
+`api.kaizenaisystems.com`. Ordinary verified replies of up to 1,000 rows can still use the
+streaming runner. Check the [release notes](https://www.kaizenaisystems.com/releases) for
+availability.
+
+**Verify SQL you already have.** Mint the token with `allowSqlVerify: true`, then call
+`verifyTenantSql` before every run. Kaizen proves the exact SQL again under the
+current policy and the schema it has stored. It uses no model and does not run the SQL.
+
+```typescript
+const { token } = await akuma.mintTenantToken(sourceId, {
+  tenantValue: sessionTenantId, allowSqlVerify: true,
+});
+const verifier = createClient({ apiKey: token }).akuma;
+const proven = await verifier.verifyTenantSql({ sql: savedReport.sql, dialect: "postgres" });
+if (proven.status !== "completed") throw new Error("This report cannot run.");
+const { rows } = await verifier.executeVerifiedResult(proven, vpcPool, { tenantId: sessionTenantId });
+```
+
+The SQL must have its own plain row limit, no surrounding space and no final
+semicolon. Do not run an `abstained` reply. Verification proves which rows a
+statement can read. It is not permission to run SQL that an end user typed. Keep
+a token with this capability on your server.
+
+**Export above 1,000 rows.** Mint the token with `exportMaxRows`, set `maxRows` and the
+row probe, and run the reply with `executeVerifiedStream`. It gives the rows to your sink in batches.
+
+```typescript
+const { token } = await akuma.mintTenantToken(sourceId, {
+  tenantValue: sessionTenantId, exportMaxRows: 50000,
+});
+const exporter = createClient({ apiKey: token }).akuma;
+const reply = await exporter.queryInteractive({
+  dialect: "postgres", prompt, mode: "sql-only", maxRows: 50000, execution: { rowProbe: true },
+});
+const { rowCount, truncation } = await exporter.executeVerifiedStream(
+  reply, vpcPool, { tenantId: sessionTenantId },
+  async (rows, signal) => { await writeRows(tempFile, rows, signal); },
+);
+```
+
+- **When the runner fails, throw away the rows that your sink got.** Publish the file only after
+  the runner has returned without an error.
+- Export is off by default on the API. Upgrade every service that runs replies before you mint
+  such a token, because older SDKs refuse the reply or read all of it into memory.
+- To export the rest of a preview without a new question, send its SQL and receipt to
+  `verifyTenantSql` with `rebound: { receipt }` and the new `maxRows`. That token also needs `allowSqlVerify`.
+  A `LIMIT` that is part of the question, such as a "top 10", stays as it is (`row_bound_fixed`).
+- PostgreSQL needs `pg` 8.21 or later without the native bindings: a `Pool`, a client from it or a `Client`. MySQL
+  and MariaDB need `mysql2`. A callback executor is refused.
+- A batch has 1,000 rows, or `batchRows` from 100 to 5,000. Memory follows the batch, so lower it for
+  large rows. The whole run, with the time in your sink, may take 30 seconds, or `timeoutMs` up to
+  five minutes.
+- Pass a `signal` to cancel. A sink that blocks the event loop cannot be interrupted.
+- Without an `ORDER BY`, a capped export has arbitrary rows. The export is one read-only
+  transaction, which stays open for as long as your sink takes.
+
+**Receipts.** Send `receipts: "signed"` with a query to get a signed `receipt`, valid for 24
+hours. Kaizen does not store it, and only Kaizen can check it. The runner refuses a
+reply that does not match its own receipt.
+
+**Follow-ups.** To let a user refer to an earlier answer, keep its question and its
+reply with a receipt, and send them back. The server must have follow-ups enabled.
+
+```typescript
+import { followUpFrom } from "@kaizen-ai-systems/sdk";
+
+const question = "Show revenue last quarter";
+const first = await kai.queryInteractive({
+  dialect: "postgres", prompt: question, mode: "sql-only", receipts: "signed",
+});
+const second = await kai.queryInteractive({
+  dialect: "postgres", prompt: "Now by month", mode: "sql-only", receipts: "signed",
+  followUp: followUpFrom(first, question),
+});
+```
+
+Kai checks the receipt, then writes and proves a complete new query. It never edits the
+earlier one, and result rows are never sent. After a policy change the request fails with
+HTTP 409 and `followup_receipt_stale`. Ask the whole question again. Each use of a receipt is
+a new billed question.
+
+**Clarifications.** A question can mean two or three things in your schema. Send
+`clarifications: "stateless"` in `sql-only` mode to let Kai ask instead of guessing. The
+server must have clarifications enabled.
+
+```typescript
+import { answerClarification, type AkumaInteractiveQueryRequest } from "@kaizen-ai-systems/sdk";
+
+const request: AkumaInteractiveQueryRequest = {
+  dialect: "postgres", prompt: "Show revenue last quarter", mode: "sql-only", clarifications: "stateless",
+};
+let reply = await kai.queryInteractive(request);
+if (reply.status === "needs_clarification" && reply.clarification) {
+  const { question, options } = reply.clarification;
+  const optionId = await askUser(question, options); // your own UI
+  reply = await kai.queryInteractive(answerClarification(request, reply, optionId));
+}
+```
+
+Each option has a `ref` that names its table, column, value or measure, so you can show
+your own name for it. Labels can contain names from your schema. Show them as plain text.
+Kaizen keeps nothing between the two requests, so the answer repeats the whole original
+request. A clarified answer is two billed questions, and a choice expires after 30 minutes.
+
+**Tenant time zones (PostgreSQL).** A token minted with
+`timezone: "America/Chicago"` makes "today" mean that zone's day, while the
+server has the feature on. The query must declare that you will run the SQL in
+that zone, and so must `verifyTenantSql`. Every runner then sets it for its
+transaction, `executeVerifiedStream` too.
+
+```typescript
+const reply = await kai.queryInteractive({
+  dialect: "postgres", prompt, mode: "sql-only", execution: { sessionTimezone: true },
+});
+const rows = await kai.executeVerified(reply, vpcPool, {
+  tenantId: sessionTenantId, expectedTimezone: "America/Chicago",
+});
+```
+
+Such a reply needs a `pg` pool, or a client with `release()` or `end()`. A
+callback is refused. `TIMEZONE_MISMATCH` means that the reply is not for
+`expectedTimezone`, and `TIMEZONE_UNSUPPORTED` that your database does not know
+the zone. In both cases the SQL was not sent.
 
 **MySQL and MariaDB.** Send `dialect: "mysql"` for both. Pass a
 `mysql2/promise` pool or connection, or a callback. The SDK refuses mysql2's

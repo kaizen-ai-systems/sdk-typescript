@@ -1,4 +1,4 @@
-import { KaizenError } from "../core/errors";
+import { KaizenError, KaizenResultTruncatedError } from "../core/errors";
 import { HttpClient } from "../core/http";
 import {
   AkumaCheckConfirmedDecodeCompatibleResponse,
@@ -20,6 +20,7 @@ import {
   AkumaCreateSavedQueryRequest,
   AkumaUpdateSavedQueryRequest,
   AkumaVerifySavedQueryRequest,
+  AkumaVerifyTenantSqlRequest,
   AkumaRunSavedQueryRequest,
   AkumaSavedQuery,
   AkumaSavedQueriesResponse,
@@ -40,14 +41,40 @@ import {
   AkumaExplainResponse,
   AkumaInteractiveConsumeRequest,
   AkumaExecuteVerifiedOptions,
+  AkumaStreamExecutor,
+  AkumaStreamResult,
+  AkumaStreamVerifiedOptions,
   AkumaMySqlConnectionLike,
   AkumaMySqlPoolLike,
   AkumaPgClientLike,
-  AkumaPgPoolLike,
+  AkumaRowBound,
+  AkumaTenantScopeReceipt,
+  AkumaTruncation,
   AkumaVerifiedExecutor,
+  AkumaVerifiedTxRunner,
+  AkumaVerifiedResult,
   AkumaInteractiveQueryResponse,
   AkumaTenantPolicyInput,
+  AkumaTenantPolicyValidation,
+  AkumaTenantPolicyWarning,
+  AkumaTableResolution,
+  AkumaTableScope,
   AkumaSourceTenantPolicy,
+  AkumaTenantPolicyVersion,
+  AkumaTenantPolicyVersionList,
+  AkumaPolicyDiff,
+  AkumaPolicyDiffSide,
+  AkumaPolicyReview,
+  AkumaRestoreTenantPolicyRequest,
+  AkumaRestoredTenantPolicy,
+  AkumaTenantPolicyDraft,
+  AkumaTenantPolicyDraftInput,
+  AkumaTenantPolicyDraftPolicy,
+  AkumaActivateTenantPolicyDraftRequest,
+  AkumaActivatedTenantPolicy,
+  AkumaReportingContract,
+  AkumaReportingContractValidation,
+  AkumaSourceReportingContract,
   AkumaTenantTokenRequest,
   AkumaTenantTokenResponse,
   AkumaListUnansweredQuestionsRequest,
@@ -57,6 +84,12 @@ import {
   AkumaProvenanceJoin,
   AkumaProvenanceProjection,
   AkumaProvenanceWarning,
+  AkumaPolicyReplayBundle,
+  AkumaPolicyReplayEngine,
+  AkumaPolicyReplayReport,
+  AkumaPolicyReplayRequest,
+  AkumaSavedPolicyTestCase,
+  AkumaSavedPolicyTestCaseInput,
   AkumaQueryRequest,
   AkumaQueryResponse,
   AkumaSchemaRequest,
@@ -65,6 +98,17 @@ import {
   AkumaSourcesResponse,
   Guardrails,
 } from "../types/akuma";
+import { knownAggregates, validReceipt, validScopeSummary } from "./akuma-receipt";
+import { parseReplayEngine, parseReplayReport, parseSavedCase, parseSavedCases, replayBundle, replayRequest, savedCase } from "./akuma-replay";
+import {
+  RowStream, checkColumns, isPgPool, mySqlCore, setTimezone, startCleanup, streamMySqlRows, streamPostgres, truncationOf,
+} from "./akuma-stream";
+import { isStatelessToken, validStatelessForm } from "./akuma-turns";
+
+/** The `code` of an abstained reply when the source's keys do not show that a join
+ * leaves each row of a total once. Present no answer. `code` is an open set: treat a
+ * value that you do not know in the same way. */
+export const AKUMA_CODE_JOIN_FANOUT_UNPROVEN = "join_fanout_unproven";
 
 function interactiveResponseErrorData(response: unknown): Record<string, unknown> {
   if (response !== null && typeof response === "object" && !Array.isArray(response)) {
@@ -75,6 +119,14 @@ function interactiveResponseErrorData(response: unknown): Record<string, unknown
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** A record as an object literal or JSON gives it. JSON.stringify would write a
+ * Map, a Set or another instance without its content. */
+function isPlainRecord(value: unknown): boolean {
+  if (!isObject(value)) return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
 
 function nonEmptyString(value: unknown): value is string {
@@ -453,11 +505,20 @@ function sourceItem(id: string): string {
   return encodeURIComponent(id);
 }
 
-function tenantPath(sourceId: string, resource: string): string {
-  if (!nonEmptyString(sourceId) || sourceId === "." || sourceId === ".." || /[/?#\s]/u.test(sourceId)) {
-    throw new KaizenError("invalid sourceId", undefined, "INVALID_REQUEST");
+/** An id that can only be one segment of a path. */
+function pathSegment(id: string, name: string): string {
+  if (!nonEmptyString(id) || id === "." || id === ".." || /[/?#\s]/u.test(id)) {
+    throw new KaizenError(`invalid ${name}`, undefined, "INVALID_REQUEST");
   }
-  return `/v1/akuma/sources/${encodeURIComponent(sourceId)}/${resource}`;
+  return encodeURIComponent(id);
+}
+
+function tenantPath(sourceId: string, resource: string): string {
+  return `/v1/akuma/sources/${pathSegment(sourceId, "sourceId")}/${resource}`;
+}
+
+function testCasePath(sourceId: string, caseId: string): string {
+  return tenantPath(sourceId, `policy-test-cases/${pathSegment(caseId, "caseId")}`);
 }
 
 function validTenantNames(value: unknown): value is string[] {
@@ -465,11 +526,29 @@ function validTenantNames(value: unknown): value is string[] {
     new Set(value).size === value.length;
 }
 
+/** Each scope has exactly one of its two members. A null one is there, too. */
+function validTableScopes(value: unknown): value is Record<string, AkumaTableScope> {
+  return isObject(value) && Object.keys(value).length <= 100 && Object.entries(value).every(([table, scope]) =>
+    nonEmptyString(table) && isObject(scope) && (scope.via === undefined
+      ? nonEmptyString(scope.tenantColumn)
+      : scope.tenantColumn === undefined && isObject(scope.via) && !missingStringField(scope.via, ["column", "parent", "parentKey"])));
+}
+
+function validPolicyWarnings(value: unknown): value is AkumaTenantPolicyWarning[] {
+  return Array.isArray(value) && Array.from(value).every((warning) =>
+    isObject(warning) && nonEmptyString(warning.code) && !optionalStringsProblem("warning", warning, ["table", "problem"]));
+}
+
+function validTableResolution(value: unknown): value is AkumaTableResolution {
+  return isObject(value) && nonEmptyString(value.table) && nonEmptyString(value.kind) && integerAtLeast(value.depth, 0) &&
+    isStrings(value.evidence) && !optionalStringsProblem("resolution", value, ["column", "parent", "parentKey"]);
+}
+
 function validTenantPolicy(value: unknown): value is AkumaTenantPolicyInput {
   if (!isObject(value)) return false;
-  const { allowedTables = [], sharedReferenceTables = [], sharedReferenceSchemas = [] } = value;
+  const { allowedTables = [], sharedReferenceTables = [], sharedReferenceSchemas = [], tableScopes = {} } = value;
   if (!validTenantNames(allowedTables) || !validTenantNames(sharedReferenceTables) ||
-      !validTenantNames(sharedReferenceSchemas)) return false;
+      !validTenantNames(sharedReferenceSchemas) || !validTableScopes(tableScopes)) return false;
   if (value.mode === "column_scope") {
     return nonEmptyString(value.tenantColumn) &&
       (value.tenantValueType === "text" || value.tenantValueType === "uuid" || value.tenantValueType === "int64") &&
@@ -478,17 +557,48 @@ function validTenantPolicy(value: unknown): value is AkumaTenantPolicyInput {
   }
   return value.mode === "schema_per_tenant" &&
     absent(value.tenantColumn) && absent(value.tenantValueType) && absent(value.rlsSessionSetting) &&
-    allowedTables.length === 0 && sharedReferenceTables.length === 0 &&
+    allowedTables.length === 0 && sharedReferenceTables.length === 0 && Object.keys(tableScopes).length === 0 &&
     (absent(value.tenantSchemaPrefix) || nonEmptyString(value.tenantSchemaPrefix));
 }
 
+/** The writable fields of a policy that the API returned. */
+function validReturnedPolicy(value: unknown): value is AkumaTenantPolicyInput {
+  return isObject(value) && validTenantPolicy(value) &&
+    ["tenantColumn", "tenantValueType", "rlsSessionSetting", "tenantSchemaPrefix"].every(
+      (key) => hasMember(value, key) && (value as Record<string, unknown>)[key] !== undefined,
+    ) && !!value.allowedTables && !!value.sharedReferenceTables && !!value.sharedReferenceSchemas;
+}
+
+function writableTableScope({ tenantColumn, via }: AkumaTableScope): AkumaTableScope {
+  return via === undefined
+    ? { tenantColumn: tenantColumn as string }
+    : { via: { column: via.column, parent: via.parent, parentKey: via.parentKey } };
+}
+
+/** Only the writable fields, even when the caller passes a previously read policy,
+ * which can have members that this version does not know. An undefined
+ * `tableScopes` is left out of the request, and `{}` is sent. */
+/** Only the members of a policy, so that what was read can be sent back. */
+function policyFields<T extends AkumaTenantPolicyInput | AkumaTenantPolicyDraftPolicy>(policy: T): T {
+  const { mode, tenantColumn, tenantValueType, rlsSessionSetting, allowedTables,
+    sharedReferenceTables, tenantSchemaPrefix, sharedReferenceSchemas, tableScopes } = policy;
+  return { mode, tenantColumn, tenantValueType, rlsSessionSetting, allowedTables,
+    sharedReferenceTables, tenantSchemaPrefix, sharedReferenceSchemas,
+    tableScopes: tableScopes && Object.fromEntries(
+      Object.entries(tableScopes).map(([table, scope]) => [table, writableTableScope(scope)])) } as T;
+}
+
+function writablePolicy(policy: AkumaTenantPolicyInput): AkumaTenantPolicyInput {
+  if (!validTenantPolicy(policy) || (policy.tableScopes !== undefined && !isPlainRecord(policy.tableScopes))) {
+    throw new KaizenError("invalid tenant policy", undefined, "INVALID_REQUEST");
+  }
+  return policyFields(policy);
+}
+
 function parseTenantPolicy(value: unknown): AkumaSourceTenantPolicy {
-  if (!isObject(value) || !validTenantPolicy(value) || !integerAtLeast(value.policyRevision, 1) ||
+  if (!isObject(value) || !validReturnedPolicy(value) || !integerAtLeast(value.policyRevision, 1) ||
       missingStringField(value, ["sourceId", "createdAt", "updatedAt"]) ||
-      ["tenantColumn", "tenantValueType", "rlsSessionSetting", "tenantSchemaPrefix"].some(
-        (key) => !hasMember(value, key) || value[key] === undefined,
-      ) ||
-      !value.allowedTables || !value.sharedReferenceTables || !value.sharedReferenceSchemas) {
+      (value.warnings !== undefined && !validPolicyWarnings(value.warnings))) {
     throw new KaizenError("invalid tenant policy response", undefined, "INVALID_RESPONSE");
   }
   return value as unknown as AkumaSourceTenantPolicy;
@@ -507,13 +617,288 @@ function validUnansweredQuestions(value: unknown): value is AkumaUnansweredQuest
       (q.samplePrompt === null || (!q.scoped && typeof q.samplePrompt === "string")));
 }
 
-function validTenantScope(value: unknown): boolean {
-  return isObject(value) && value.verified === true &&
+/** What each checker says: the SQL's database, whether the server ran it in a
+ * transaction, whether it needs the reply's time zone, and whether its limit asks
+ * for one row past the cap. */
+interface TenantScopeChecker { mysql: boolean; dbTxn: boolean; sessionTz: boolean; rowProbe: boolean }
+
+// Every checker value, looked up whole and never split. This is the only place
+// that compares one.
+const TENANT_SCOPE_CHECKERS: Record<AkumaTenantScopeReceipt["checker"], TenantScopeChecker> = {
+  "sql_parser_pg": { mysql: false, dbTxn: false, sessionTz: false, rowProbe: false },
+  "sql_parser_pg+db_txn": { mysql: false, dbTxn: true, sessionTz: false, rowProbe: false },
+  "sql_parser_pg+session_tz": { mysql: false, dbTxn: false, sessionTz: true, rowProbe: false },
+  "sql_parser_pg+db_txn+session_tz": { mysql: false, dbTxn: true, sessionTz: true, rowProbe: false },
+  "sql_parser_pg+row_probe": { mysql: false, dbTxn: false, sessionTz: false, rowProbe: true },
+  "sql_parser_pg+db_txn+row_probe": { mysql: false, dbTxn: true, sessionTz: false, rowProbe: true },
+  "sql_parser_pg+session_tz+row_probe": { mysql: false, dbTxn: false, sessionTz: true, rowProbe: true },
+  "sql_parser_pg+db_txn+session_tz+row_probe": { mysql: false, dbTxn: true, sessionTz: true, rowProbe: true },
+  "sql_parser_mysql": { mysql: true, dbTxn: false, sessionTz: false, rowProbe: false },
+  "sql_parser_mysql+row_probe": { mysql: true, dbTxn: false, sessionTz: false, rowProbe: true },
+};
+
+function tenantScopeChecker(value: unknown): TenantScopeChecker | undefined {
+  return typeof value === "string" && hasMember(TENANT_SCOPE_CHECKERS as unknown as Record<string, unknown>, value)
+    ? TENANT_SCOPE_CHECKERS[value as AkumaTenantScopeReceipt["checker"]] : undefined;
+}
+
+/** The parsed checker of a valid receipt. The mode alone decides rlsArmed. An armed
+ * setting needs a transaction, but the server also runs SQL in one without arming
+ * a setting. */
+function validTenantScope(value: unknown): TenantScopeChecker | undefined {
+  if (!isObject(value)) return undefined;
+  const checker = tenantScopeChecker(value.checker);
+  return checker && value.verified === true &&
     (value.mode === "column_ast" || value.mode === "column_ast_and_rls" || value.mode === "schema_per_tenant") &&
     value.rlsArmed === (value.mode === "column_ast_and_rls") &&
-    (!value.rlsArmed || value.checker === "sql_parser_pg+db_txn") &&
-    (value.checker === "sql_parser_pg" || value.checker === "sql_parser_pg+db_txn" || value.checker === "sql_parser_mysql") &&
-    integerAtLeast(value.scopedTables, 0) && integerAtLeast(value.sharedReferenceTables, 0);
+    (!value.rlsArmed || checker.dbTxn) &&
+    integerAtLeast(value.scopedTables, 0) && integerAtLeast(value.sharedReferenceTables, 0) ? checker : undefined;
+}
+
+// The largest cap a request gets without declaring the row probe, and the most
+// rows the buffered runners hold in memory.
+const DEFAULT_ROW_CAP = 1000;
+
+/** Whether a reply's row bound is one the server issues with its checker. Only a
+ * reply without a probe may omit it. */
+function validRowBound(value: unknown, checker: TenantScopeChecker): boolean {
+  if (value === undefined) return !checker.rowProbe;
+  return isObject(value) && integerAtLeast(value.cap, 1) && integerAtLeast(value.sqlLimit, 1) &&
+    (value.source === "injected" || value.source === "query" || value.source === "saved") &&
+    typeof value.probeRequested === "boolean" && value.probe === checker.rowProbe &&
+    (value.offset === undefined || integerAtLeast(value.offset, 0)) &&
+    (value.rebound === undefined || typeof value.rebound === "boolean") &&
+    (!value.rebound || value.source === "injected") &&
+    (value.cap <= DEFAULT_ROW_CAP || value.probeRequested) &&
+    (value.probe ? value.probeRequested && value.sqlLimit === value.cap + 1 : value.sqlLimit <= value.cap);
+}
+
+/** The rows a runner may return and what is known about the rest. The cap is
+ * counted here and never written into the SQL. The rows are a copy, because the
+ * client can keep the driver's array and change it after the count. */
+function boundRows<TRow>(bound: AkumaRowBound | undefined, fetched: TRow[]): AkumaVerifiedResult<TRow> {
+  const result = (truncation: AkumaTruncation): AkumaVerifiedResult<TRow> => {
+    const rows = fetched.slice(0, bound?.cap);
+    return {
+      rows, rowCount: rows.length, rowCap: bound?.cap ?? null, truncation,
+      truncated: truncation === "exact" || truncation === "possible",
+    };
+  };
+  if (!bound) return result("unknown");
+  if (fetched.length > bound.sqlLimit) {
+    throw new KaizenError("The database returned more rows than the verified SQL allows", undefined, "INVALID_RESPONSE");
+  }
+  return result(truncationOf(bound, fetched.length));
+}
+
+/** Runs a callback executor, which supplies the connection and passes on the rows
+ * that run gives it, in the same array or an unchanged copy. run settles only
+ * after its transaction has ended, so rows count only when they come from a run
+ * that ended cleanly. A callback that catches a failure, or returns other rows,
+ * gets no result. The callback never holds an array that the caller receives. */
+async function runCallback<TRow>(
+  callback: AkumaVerifiedTxRunner<TRow>,
+  run: (client: AkumaPgClientLike | AkumaMySqlConnectionLike) => Promise<AkumaVerifiedResult<TRow>>,
+): Promise<AkumaVerifiedResult<TRow>> {
+  const finished: AkumaVerifiedResult<TRow>[] = [];
+  let failure: { error: unknown } | undefined;
+  const returned: unknown = await callback(async (client) => {
+    try {
+      const result = await run(client);
+      finished.push(result);
+      return result.rows.slice();
+    } catch (error) {
+      failure = { error };
+      throw error;
+    }
+  });
+  const result = finished.find(({ rows }) => Array.isArray(returned) && returned.length === rows.length &&
+    rows.every((row, i) => Object.is(returned[i], row)));
+  if (result) return { ...result, rows: result.rows.slice() };
+  // The callback caught this error. Without it, nobody would learn the cause.
+  if (failure && finished.length === 0) throw failure.error;
+  throw new KaizenError("The executor callback must return the rows that the runner gave it", undefined, "INVALID_RESPONSE");
+}
+
+const contractHash = /^[0-9a-f]{64}$/;
+const timezoneName = /^[A-Za-z0-9_+-]+(\/[A-Za-z0-9_+-]+){0,2}$/;
+
+/** The server's limit is 64 characters too. */
+function validTimezone(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 64 && timezoneName.test(value);
+}
+
+function isStrings(value: unknown): value is string[] {
+  return Array.isArray(value) && Array.from(value).every((item) => typeof item === "string");
+}
+
+/** Checks the reporting receipt and column metadata of a reply, if any, when it
+ * is parsed and again before executeVerified. Unknown members are ignored. */
+function validReporting(reply: AkumaInteractiveQueryResponse): boolean {
+  const { reporting, columnMetadata: entries } = reply as { reporting?: unknown; columnMetadata?: unknown };
+  const checker = validTenantScope(reply.tenantScope);
+  if (reporting === undefined) return entries === undefined && !checker?.sessionTz;
+  if (reply.status !== "completed" || reply.code || !checker || !isObject(reporting)) return false;
+  const { rules } = reporting;
+  if (reporting.verified !== true ||
+      reporting.checker !== (checker.mysql ? "reporting_ast_mysql" : "reporting_ast_pg") ||
+      !isObject(rules) || !isStrings(rules.measures) ||
+      !["requiredFilters", "enumColumns", "unitColumns"].every((key) => integerAtLeast(rules[key], 0))) return false;
+  // A receipt names a contract, a time zone or both.
+  if (checker.sessionTz ? !validTimezone(reporting.timezone) : reporting.timezone !== undefined) return false;
+  if (reporting.contractHash === undefined && reporting.contractRevision === undefined) {
+    return checker.sessionTz && entries === undefined;
+  }
+  if (typeof reporting.contractHash !== "string" || !contractHash.test(reporting.contractHash) ||
+      !integerAtLeast(reporting.contractRevision, 1)) return false;
+  if (entries === undefined) return true;
+  if (!Array.isArray(entries) || !Array.from(entries).every(validColumnMetadata) ||
+      new Set(entries.map(({ index }) => index)).size !== entries.length) return false;
+  // The currency is read from exactly one other column.
+  return entries.every((entry) => entry.unit?.currencyOutput === undefined ||
+    entries.filter((other) => other !== entry && other.name === entry.unit.currencyOutput).length === 1);
+}
+
+function validColumnMetadata(value: unknown): boolean {
+  if (!isObject(value) || !integerAtLeast(value.index, 0) || typeof value.name !== "string" ||
+      optionalStringsProblem("columnMetadata", value, ["table", "column", "aggregate", "measure"])) return false;
+  const { enum: codes, unit } = value;
+  if (codes !== undefined && !(isObject(codes) && (codes.type === "integer" || codes.type === "string") &&
+      isObject(codes.values) && isStrings(Object.values(codes.values)))) return false;
+  return unit === undefined || (isObject(unit) && unit.unit === "minor" && integerAtLeast(unit.scale, 0) && unit.scale <= 6 &&
+    !optionalStringsProblem("unit", unit, ["currencyColumn", "currency", "currencyOutput"]));
+}
+
+/** What a stored contract and a validated one have in common. */
+function validContractResult(value: Record<string, unknown>): boolean {
+  return isDigest(value.contractHash) &&
+    isObject(value.contract) && value.contract.version === 1 && isObject(value.contract.tables) &&
+    validContractWarnings(value.warnings);
+}
+
+function isDigest(value: unknown): value is string {
+  return typeof value === "string" && contractHash.test(value);
+}
+
+function validContractWarnings(value: unknown): boolean {
+  return Array.isArray(value) && value.every((w) => isObject(w) && typeof w.path === "string" && typeof w.code === "string");
+}
+
+/** A revision to send. A larger integer would be another number on the wire. */
+function isRevision(value: unknown, min: number): value is number {
+  return integerAtLeast(value, min) && Number.isSafeInteger(value);
+}
+
+function validPolicyVersion(value: unknown): value is AkumaTenantPolicyVersion {
+  if (!isObject(value) || !isObject(value.reportingContract)) return false;
+  const contract = value.reportingContract;
+  return integerAtLeast(value.policyRevision, 1) && !missingStringField(value, ["event", "provenance", "recordedAt"]) &&
+    typeof value.live === "boolean" &&
+    (value.restoredFromRevision === null || integerAtLeast(value.restoredFromRevision, 1)) &&
+    (value.event === "deleted" ? value.policyDigest === null : isDigest(value.policyDigest)) &&
+    nonEmptyString(contract.state) && (contract.revision === null || integerAtLeast(contract.revision, 1)) &&
+    (contract.hash === null || isDigest(contract.hash)) &&
+    (value.policy === undefined || validReturnedPolicy(value.policy));
+}
+
+function versionPath(sourceId: string, revision: number, suffix = ""): string {
+  const path = tenantPath(sourceId, "tenant-policy/versions/");
+  if (!isRevision(revision, 1)) {
+    throw new KaizenError("invalid tenant policy revision", undefined, "INVALID_REQUEST");
+  }
+  return `${path}${revision}${suffix}`;
+}
+
+function validPolicyChange(value: unknown): boolean {
+  return isObject(value) && typeof value.path === "string" &&
+    (value.op === "add" || value.op === "remove" || value.op === "replace") &&
+    hasMember(value, "from") === (value.op !== "add") && hasMember(value, "to") === (value.op !== "remove");
+}
+
+/** The members that a restore and an activation have in common. */
+function reviewedWrite(value: { expectedPolicyRevision: number; expectedContractRevision: number; reviewed?: AkumaPolicyReview }) {
+  if (!isObject(value) || !isRevision(value.expectedPolicyRevision, 0) || !isRevision(value.expectedContractRevision, 0)) return undefined;
+  const { expectedPolicyRevision, expectedContractRevision, reviewed } = value as typeof value & { reviewed?: AkumaPolicyReview };
+  if (reviewed === undefined) return { expectedPolicyRevision, expectedContractRevision };
+  if (!isObject(reviewed) || !isDigest(reviewed.policyDigest) || !isDigest(reviewed.schemaDigest) ||
+      (reviewed.contractHash !== null && !isDigest(reviewed.contractHash))) return undefined;
+  const { policyDigest, contractHash: hash, schemaDigest } = reviewed as AkumaPolicyReview;
+  return { expectedPolicyRevision, expectedContractRevision, reviewed: { policyDigest, contractHash: hash, schemaDigest } };
+}
+
+function validContractIdentity(value: unknown): boolean {
+  return value === null || (isObject(value) && integerAtLeast(value.revision, 1) && isDigest(value.hash));
+}
+
+function validPolicyProblem(value: unknown): boolean {
+  return isObject(value) && typeof value.path === "string" && nonEmptyString(value.code) && !optionalStringsProblem("problem", value, ["detail"]);
+}
+
+/** A policy that can break the rules. The answer has every member but `tableScopes`. */
+function validDraftPolicy(value: unknown): boolean {
+  return isObject(value) && typeof value.mode === "string" &&
+    ["tenantColumn", "tenantValueType", "rlsSessionSetting", "tenantSchemaPrefix"].every(
+      (key) => value[key] === null || typeof value[key] === "string") &&
+    [value.allowedTables, value.sharedReferenceTables, value.sharedReferenceSchemas].every(isStrings) &&
+    (value.tableScopes === undefined || validTableScopes(value.tableScopes));
+}
+
+function parsePolicyDraft(value: unknown): AkumaTenantPolicyDraft {
+  const contract = isObject(value) && isObject(value.reportingContract) ? value.reportingContract : {};
+  if (!isObject(value) || missingStringField(value, ["draftId", "updatedAt"]) || !integerAtLeast(value.draftVersion, 1) ||
+      !isDigest(value.draftDigest) || typeof value.valid !== "boolean" || !validDraftPolicy(value.policy) ||
+      ![value.basePolicyRevision, value.baseContractRevision].every((revision) => revision === null || integerAtLeast(revision, 1)) ||
+      !(contract.disposition === "replace"
+        ? validContractResult(contract)
+        : (contract.disposition === "keep" || contract.disposition === "remove") && validContractWarnings(contract.warnings) &&
+          contract.contract === undefined && contract.contractHash === undefined) ||
+      !Array.isArray(value.problems) || !value.problems.every(validPolicyProblem) || !validPolicyWarnings(value.warnings)) {
+    throw new KaizenError("invalid tenant policy draft response", undefined, "INVALID_RESPONSE");
+  }
+  return value as unknown as AkumaTenantPolicyDraft;
+}
+
+function writableDraft(draft: AkumaTenantPolicyDraftInput): AkumaTenantPolicyDraftInput {
+  const invalid = new KaizenError("invalid tenant policy draft", undefined, "INVALID_REQUEST");
+  if (!isObject(draft) || !isObject(draft.policy)) throw invalid;
+  const { policy, reportingContract, expectedDraftId, expectedDraftVersion } = draft as AkumaTenantPolicyDraftInput;
+  if (typeof policy.mode !== "string" ||
+      (policy.tableScopes !== undefined && (!validTableScopes(policy.tableScopes) || !isPlainRecord(policy.tableScopes))) ||
+      (expectedDraftId !== undefined && !nonEmptyString(expectedDraftId)) ||
+      (expectedDraftVersion !== undefined && !isRevision(expectedDraftVersion, 0))) throw invalid;
+  const body: AkumaTenantPolicyDraftInput = { policy: policyFields(policy), expectedDraftId, expectedDraftVersion };
+  if (reportingContract !== undefined) {
+    if (!isObject(reportingContract)) throw invalid;
+    const { disposition, contract } = reportingContract as { disposition: string; contract?: AkumaReportingContract };
+    if (disposition === "replace" && isObject(contract)) {
+      body.reportingContract = { disposition, contract };
+    } else if ((disposition === "keep" || disposition === "remove") && contract === undefined) {
+      body.reportingContract = { disposition };
+    } else {
+      throw invalid;
+    }
+  }
+  return body;
+}
+
+function parseReportingContract(value: unknown): AkumaSourceReportingContract {
+  if (!isObject(value) || !validContractResult(value) || !integerAtLeast(value.contractRevision, 1) || value.formatVersion !== 1 ||
+      (value.dialect !== "postgres" && value.dialect !== "mysql") ||
+      missingStringField(value, ["sourceId", "createdAt", "updatedAt"]) ||
+      (hasMember(value, "unchanged") && typeof value.unchanged !== "boolean")) {
+    throw new KaizenError("invalid reporting contract response", undefined, "INVALID_RESPONSE");
+  }
+  return value as unknown as AkumaSourceReportingContract;
+}
+
+/** Closes the connection behind a client that the caller passed. */
+async function closeClient(client: AkumaPgClientLike, reason: Error | boolean): Promise<void> {
+  try {
+    if (client.release) client.release(reason);
+    else await startCleanup()(Promise.resolve(client.end?.()));
+  } catch {
+    // The query error explains the failure. Keep it.
+  }
 }
 
 interface MySqlConfig {
@@ -549,136 +934,220 @@ function checkMySqlText(sql: string): void {
   }
 }
 
+const mySqlInvalid = (message: string) => new KaizenError(message, undefined, "INVALID_REQUEST");
+
+function checkMySqlConfig(config: MySqlConfig | undefined): void {
+  if (config?.multipleStatements || (Number(config?.clientFlags) & MYSQL_MULTI_STATEMENTS) !== 0) {
+    throw mySqlInvalid("Refusing a MySQL connection with multipleStatements enabled");
+  }
+  // mysql2 sends the text this function returns, not the SQL it is given.
+  if (typeof config?.queryFormat === "function") {
+    throw mySqlInvalid("Refusing a MySQL connection with a custom queryFormat");
+  }
+}
+
+type MySqlQuery = (text: string) => Promise<{ rows: Record<string, unknown>[]; fields: { name: string }[] }>;
+
+/** A connection's part in a run. destroy closes it for good and remembers that. */
+interface MySqlRun<T> {
+  sql: string;
+  timeoutMs: number;
+  method: string;
+  /** Runs the SQL. After a failure that leaves unread rows it calls destroy. */
+  read(query: MySqlQuery): Promise<T>;
+  destroy(): void;
+  destroyed(): boolean;
+  /** How the statements up to the cleanup wait for the database. */
+  wait?<V>(work: Promise<V>): Promise<V>;
+  /** Called when the cleanup starts. All of its statements wait through the result. */
+  startCleanup(): <V>(work: Promise<V>) => Promise<V>;
+}
+
 // Invariants:
 //  1. SET TRANSACTION fails with 1568 inside a transaction, before anything
 //     could commit or roll back the caller's work.
 //  2. The SQL runs unchanged between START TRANSACTION READ ONLY and ROLLBACK.
 //  3. The connection leaves with its own timeout restored, or destroyed.
-async function executeVerifiedMySql<TRow>(
-  sql: string, timeoutMs: number, executor: AkumaVerifiedExecutor<TRow>,
-): Promise<TRow[]> {
-  const invalid = (message: string) => new KaizenError(message, undefined, "INVALID_REQUEST");
-  const checkConfig = (config: MySqlConfig | undefined) => {
-    if (config?.multipleStatements || (Number(config?.clientFlags) & MYSQL_MULTI_STATEMENTS) !== 0) {
-      throw invalid("Refusing a MySQL connection with multipleStatements enabled");
-    }
-    // mysql2 sends the text this function returns, not the SQL it is given.
-    if (typeof config?.queryFormat === "function") {
-      throw invalid("Refusing a MySQL connection with a custom queryFormat");
-    }
+//  4. No result leaves before ROLLBACK and the timeout's restore succeed.
+async function runMySql<T>(client: AkumaPgClientLike | AkumaMySqlConnectionLike, run: MySqlRun<T>): Promise<T> {
+  const { sql, timeoutMs, destroy, wait = work => work } = run;
+  const conn = client as AkumaMySqlConnectionLike & {
+    promise?: unknown; config?: MySqlConfig; connection?: { config?: MySqlConfig };
   };
-  let destroyed = false;
-  const run = async (client: AkumaPgClientLike | AkumaMySqlConnectionLike): Promise<TRow[]> => {
-    const conn = client as AkumaMySqlConnectionLike & {
-      promise?: unknown; config?: MySqlConfig; connection?: { config?: MySqlConfig };
-    };
-    // mysql2's callback API has promise(), which returns the usable object.
-    if (typeof conn?.query !== "function" || typeof conn.destroy !== "function" || typeof conn.promise === "function") {
-      throw invalid("Expected a mysql2/promise connection");
-    }
-    checkConfig(conn.config ?? conn.connection?.config);
-    const query = async (text: string): Promise<{ rows: Record<string, unknown>[]; fields: { name: string }[] }> => {
-      // Connection defaults can reshape rows and round large BIGINT values.
-      const reply: unknown = await conn.query({
-        sql: text, values: [], rowsAsArray: false, nestTables: false, supportBigNumbers: true,
-      });
-      if (!Array.isArray(reply)) throw invalid("Expected a mysql2/promise connection");
-      return { rows: reply[0], fields: reply[1] };
-    };
-    const read = async (text: string): Promise<string[]> =>
-      Object.values((await query(text)).rows?.[0] ?? {}).map(String);
-    const destroy = () => {
-      destroyed = true;
-      try {
-        conn.destroy();
-      } catch {
-        // The connection is already unusable.
-      }
-    };
-
-    // Alone, because PostgreSQL also answers it.
-    const [version = ""] = await read("SELECT VERSION()");
-    const mariadb = /mariadb/i.test(version);
-    const [, major, minor] = (/^(?:5\.5\.5-)?(\d+)\.(\d+)/.exec(version) ?? []).map(Number);
-    if (!(mariadb ? major > 10 || (major === 10 && minor >= 6) : major >= 8)) {
-      throw invalid("This reply requires MySQL 8.0 or MariaDB 10.6 or later");
-    }
-    const variable = mariadb ? "max_statement_time" : "max_execution_time";
-    const [sqlMode = "", clientCharset = "", connectionCharset = "", saved = ""] = await read(
-      `SELECT @@session.sql_mode, @@character_set_client, @@character_set_connection, @@session.${variable}`);
-    const [mode] = MYSQL_FORBIDDEN_MODE.exec(sqlMode) ?? [];
-    if (mode) throw invalid(`Refusing a MySQL connection in sql_mode ${mode.toUpperCase()}`);
-    if (/[^\x00-\x7f]/.test(sql) && ![clientCharset, connectionCharset].every(name => /^utf8/i.test(name))) {
-      throw invalid("Non-ASCII SQL requires a utf8mb4 MySQL connection");
-    }
-    // MariaDB counts seconds to the microsecond, MySQL whole milliseconds.
-    if (!(mariadb ? /^\d{1,8}(\.\d{1,6})?$/ : /^\d{1,10}$/).test(saved)) {
-      throw invalid(`Cannot read ${variable} from the MySQL connection`);
-    }
-    const requested = mariadb ? timeoutMs / 1000 : timeoutMs;
-    const limit = Number(saved) > 0 && Number(saved) < requested ? saved : mariadb ? requested.toFixed(3) : timeoutMs;
-
-    try {
-      await query("SET TRANSACTION READ ONLY");
-    } catch (error) {
-      if ((error as { errno?: unknown } | null)?.errno === 1568) {
-        throw invalid("Connection must be idle before executeVerified");
-      }
-      destroy();
-      throw error;
-    }
-    let rows: TRow[] = [];
-    let failure: { error: unknown } | undefined;
-    try {
-      await query("START TRANSACTION READ ONLY");
-      await query(`SET SESSION ${variable} = ${limit}`);
-      const result = await query(sql);
-      if (!Array.isArray(result.rows) || !Array.isArray(result.fields)) {
-        throw new KaizenError("Query returned no result set", undefined, "INVALID_RESPONSE");
-      }
-      if (new Set(result.fields.map(field => field.name)).size !== result.fields.length) {
-        throw new KaizenError("Query returned duplicate column names", undefined, "INVALID_RESPONSE");
-      }
-      rows = result.rows as TRow[];
-    } catch (error) {
-      failure = { error };
-    }
-    try {
-      await query("ROLLBACK");
-      await query(`SET SESSION ${variable} = ${saved}`);
-    } catch (rollbackError) {
-      destroy();
-      if (!failure) throw rollbackError;
-      if (typeof failure.error === "object" && failure.error !== null) {
-        Reflect.defineProperty(failure.error, "rollbackError", { value: rollbackError, configurable: true });
-      }
-    }
-    if (failure) throw failure.error;
-    return rows;
+  // mysql2's callback API has promise(), which returns the usable object.
+  if (typeof conn?.query !== "function" || typeof conn.destroy !== "function" || typeof conn.promise === "function") {
+    throw mySqlInvalid("Expected a mysql2/promise connection");
+  }
+  checkMySqlConfig(conn.config ?? conn.connection?.config);
+  const queryWith = (settle: <V>(work: Promise<V>) => Promise<V>): MySqlQuery => async (text) => {
+    // Connection defaults can reshape rows and round large BIGINT values.
+    const reply: unknown = await settle(conn.query({
+      sql: text, values: [], rowsAsArray: false, nestTables: false, supportBigNumbers: true,
+    }));
+    if (!Array.isArray(reply)) throw mySqlInvalid("Expected a mysql2/promise connection");
+    return { rows: reply[0], fields: reply[1] };
   };
+  const query = queryWith(wait);
+  const read = async (text: string): Promise<string[]> =>
+    Object.values((await query(text)).rows?.[0] ?? {}).map(String);
 
-  if (typeof executor === "function") return executor(run);
+  // Alone, because PostgreSQL also answers it.
+  const [version = ""] = await read("SELECT VERSION()");
+  const mariadb = /mariadb/i.test(version);
+  const [, major, minor] = (/^(?:5\.5\.5-)?(\d+)\.(\d+)/.exec(version) ?? []).map(Number);
+  if (!(mariadb ? major > 10 || (major === 10 && minor >= 6) : major >= 8)) {
+    throw mySqlInvalid("This reply requires MySQL 8.0 or MariaDB 10.6 or later");
+  }
+  const variable = mariadb ? "max_statement_time" : "max_execution_time";
+  const [sqlMode = "", clientCharset = "", connectionCharset = "", saved = ""] = await read(
+    `SELECT @@session.sql_mode, @@character_set_client, @@character_set_connection, @@session.${variable}`);
+  const [mode] = MYSQL_FORBIDDEN_MODE.exec(sqlMode) ?? [];
+  if (mode) throw mySqlInvalid(`Refusing a MySQL connection in sql_mode ${mode.toUpperCase()}`);
+  if (/[^\x00-\x7f]/.test(sql) && ![clientCharset, connectionCharset].every(name => /^utf8/i.test(name))) {
+    throw mySqlInvalid("Non-ASCII SQL requires a utf8mb4 MySQL connection");
+  }
+  // MariaDB counts seconds to the microsecond, MySQL whole milliseconds.
+  if (!(mariadb ? /^\d{1,8}(\.\d{1,6})?$/ : /^\d{1,10}$/).test(saved)) {
+    throw mySqlInvalid(`Cannot read ${variable} from the MySQL connection`);
+  }
+  const requested = mariadb ? timeoutMs / 1000 : timeoutMs;
+  const limit = Number(saved) > 0 && Number(saved) < requested ? saved : mariadb ? requested.toFixed(3) : timeoutMs;
+
+  try {
+    await query("SET TRANSACTION READ ONLY");
+  } catch (error) {
+    if ((error as { errno?: unknown } | null)?.errno === 1568) {
+      throw mySqlInvalid(`Connection must be idle before ${run.method}`);
+    }
+    destroy();
+    throw error;
+  }
+  let outcome: { result: T } | { error: unknown };
+  try {
+    await query("START TRANSACTION READ ONLY");
+    await query(`SET SESSION ${variable} = ${limit}`);
+    outcome = { result: await run.read(query) };
+  } catch (error) {
+    if (run.destroyed()) throw error;
+    outcome = { error };
+  }
+  const last = queryWith(run.startCleanup());
+  try {
+    await last("ROLLBACK");
+    await last(`SET SESSION ${variable} = ${saved}`);
+  } catch (rollbackError) {
+    destroy();
+    if ("result" in outcome) throw rollbackError;
+    if (typeof outcome.error === "object" && outcome.error !== null) {
+      Reflect.defineProperty(outcome.error, "rollbackError", { value: rollbackError, configurable: true });
+    }
+  }
+  if ("result" in outcome) return outcome.result;
+  throw outcome.error;
+}
+
+/** The pool behind an executor, or undefined for a connection. */
+function mySqlPool(executor: unknown): AkumaMySqlPoolLike | undefined {
   const pool = (executor ?? {}) as Partial<AkumaMySqlPoolLike> & {
     promise?: unknown; pool?: { config?: { connectionConfig?: MySqlConfig } };
   };
-  if (typeof pool.getConnection !== "function") return run(executor as AkumaMySqlConnectionLike);
+  if (typeof pool.getConnection !== "function") return undefined;
   // Without its callback, the callback API's getConnection() throws later, outside this call.
-  if (typeof pool.promise === "function") throw invalid("Expected a mysql2/promise pool");
-  checkConfig(pool.pool?.config?.connectionConfig);
-  const conn = await (executor as AkumaMySqlPoolLike).getConnection();
-  let rows: TRow[];
+  if (typeof pool.promise === "function") throw mySqlInvalid("Expected a mysql2/promise pool");
+  checkMySqlConfig(pool.pool?.config?.connectionConfig);
+  return executor as AkumaMySqlPoolLike;
+}
+
+/** Calls work with a pool's connection, or with the caller's own, and gives a
+ * pooled one back unless it was destroyed. */
+async function withMySqlConnection<T>(
+  executor: unknown, destroyed: () => boolean, work: (conn: AkumaMySqlConnectionLike) => Promise<T>,
+  acquire: (pool: AkumaMySqlPoolLike) => Promise<AkumaMySqlConnectionLike> = pool => pool.getConnection(),
+): Promise<T> {
+  const pool = mySqlPool(executor);
+  if (!pool) return work(executor as AkumaMySqlConnectionLike);
+  const conn = await acquire(pool);
+  let result: T;
   try {
-    rows = await run(conn);
+    result = await work(conn);
   } catch (error) {
     try {
-      if (!destroyed) conn.release?.();
+      if (!destroyed()) conn.release?.();
     } catch {
       // The query error explains the failure. Keep it.
     }
     throw error;
   }
   conn.release?.();
-  return rows;
+  return result;
+}
+
+/** Runs checked SQL and returns what accept makes of its rows. accept checks the
+ * row count before any row leaves this function. */
+async function executeVerifiedMySql<TRow>(
+  sql: string, timeoutMs: number, executor: AkumaVerifiedExecutor<TRow>,
+  accept: (rows: TRow[]) => AkumaVerifiedResult<TRow>,
+): Promise<AkumaVerifiedResult<TRow>> {
+  let destroyed = false;
+  const run = (conn: AkumaPgClientLike | AkumaMySqlConnectionLike) => runMySql(conn, {
+    sql, timeoutMs, method: "executeVerified",
+    read: async (query) => {
+      const { rows, fields } = await query(sql);
+      if (!Array.isArray(rows)) throw new KaizenError("Query returned no result set", undefined, "INVALID_RESPONSE");
+      checkColumns(fields);
+      return accept(rows as TRow[]);
+    },
+    destroy: () => {
+      destroyed = true;
+      try {
+        (conn as AkumaMySqlConnectionLike).destroy();
+      } catch {
+        // The connection is already unusable.
+      }
+    },
+    destroyed: () => destroyed,
+    startCleanup,
+  });
+  if (typeof executor === "function") return runCallback(executor, run);
+  return withMySqlConnection(executor, () => destroyed, run);
+}
+
+/** Streams checked SQL on a mysql2/promise pool or connection. */
+async function streamMySql<TRow>(run: RowStream<TRow>, sql: string, timeoutMs: number, executor: unknown): Promise<void> {
+  let destroyed = false;
+  await withMySqlConnection(executor, () => destroyed, async (conn) => {
+    const core = mySqlCore(conn);
+    if (!core) throw mySqlInvalid("This MySQL driver cannot stream. Export needs mysql2 with row streaming.");
+    run.check();
+    const destroy = () => {
+      if (destroyed) return;
+      destroyed = true;
+      try {
+        conn.destroy();
+      } catch {
+        // The connection is already unusable.
+      }
+      core.stream.destroy(); // destroy() above can wait for the server to close the socket
+    };
+    try {
+      await runMySql(conn, {
+        sql, timeoutMs, method: "executeVerifiedStream",
+        read: () => streamMySqlRows(run, core, sql, destroy),
+        // A run that ended early can leave a statement open, so nothing may follow it.
+        destroy, destroyed: () => destroyed || run.spoiled, wait: work => run.wait(work), startCleanup,
+      });
+    } catch (error) {
+      if (run.spoiled) destroy();
+      throw error;
+    }
+  }, (pool) => {
+    const connecting = pool.getConnection();
+    return run.wait(connecting).catch((error: unknown) => {
+      connecting.then(late => late.release?.(), () => undefined);
+      throw error;
+    });
+  });
+  run.check(); // it can have ended during the cleanup, which has its own limit
 }
 
 function parseAkumaInteractiveResponse(response: unknown): AkumaInteractiveQueryResponse {
@@ -713,12 +1182,22 @@ function parseAkumaInteractiveResponse(response: unknown): AkumaInteractiveQuery
     );
   }
   if ((hasMember(payloadData, "code") && typeof payload.code !== "string") ||
-      (payload.status === "completed" && payload.code === "tenant_scope_unproven")) {
+      (payload.status === "completed" &&
+        (payload.code === "tenant_scope_unproven" || payload.code === "row_bound_unproven" ||
+          payload.code === "reporting_contract_unproven" || payload.code === AKUMA_CODE_JOIN_FANOUT_UNPROVEN))) {
     throw new KaizenError("invalid interactive response code", undefined, "INVALID_RESPONSE", undefined, payloadData);
   }
   if (hasMember(payloadData, "tenantScope") &&
       (payload.status !== "completed" || payload.code || !validTenantScope(payload.tenantScope))) {
     throw new KaizenError("invalid interactive tenantScope", undefined, "INVALID_RESPONSE", undefined, payloadData);
+  }
+  if (!validReporting(payload)) {
+    throw new KaizenError("invalid interactive reporting or columnMetadata", undefined, "INVALID_RESPONSE", undefined, payloadData);
+  }
+  const checker = validTenantScope(payload.tenantScope);
+  if (hasMember(payloadData, "rowBound") && (!checker || payload.rowBound === undefined) ||
+      checker && !validRowBound(payload.rowBound, checker)) {
+    throw new KaizenError("invalid interactive rowBound", undefined, "INVALID_RESPONSE", undefined, payloadData);
   }
   // abstained may carry `result: null`; abstainedEnvelopeProblem below owns
   // every abstained result shape.
@@ -766,6 +1245,16 @@ function parseAkumaInteractiveResponse(response: unknown): AkumaInteractiveQuery
       undefined,
       payloadData,
     );
+  }
+  if (hasMember(payloadData, "scopeSummary")) {
+    if (!checker || !validScopeSummary(payload.scopeSummary)) {
+      throw new KaizenError("invalid interactive scopeSummary", undefined, "INVALID_RESPONSE", undefined, payloadData);
+    }
+    normalized.scopeSummary = knownAggregates(payload.scopeSummary);
+  }
+  if (hasMember(payloadData, "receipt") && (!checker || !payload.tenantScope ||
+      !validReceipt(payload.receipt, payload.result?.sql, payload.tenantScope.checker, checker.mysql, payload.rowBound, payload.reporting))) {
+    throw new KaizenError("invalid interactive receipt", undefined, "INVALID_RESPONSE", undefined, payloadData);
   }
   if (hasClarification && !isObject(payload.clarification)) {
     throw new KaizenError(
@@ -943,6 +1432,9 @@ function parseAkumaInteractiveResponse(response: unknown): AkumaInteractiveQuery
         payloadData,
       );
     }
+    if (!validStatelessForm(cl)) {
+      throw new KaizenError("invalid stateless clarification", undefined, "INVALID_RESPONSE", undefined, payloadData);
+    }
   }
   return normalized;
 }
@@ -952,36 +1444,198 @@ export class AkumaClient {
 
   /** Translate natural language to SQL */
   async query(req: AkumaQueryRequest): Promise<AkumaQueryResponse> {
-    // The legacy route takes no metricAction: send a copy without it, leaving
-    // the caller's object and every other member unchanged.
+    // The legacy route takes none of these members: send a copy without them,
+    // leaving the caller's object and every other member unchanged.
     const body: Partial<AkumaInteractiveQueryRequest> = { ...req };
     delete body.metricAction;
+    delete body.execution;
+    delete body.receipts;
+    delete body.clarifications;
+    delete body.clarificationReply;
+    delete body.followUp;
     return this.http.post<AkumaQueryResponse>("/v1/akuma/query", body);
   }
 
-  /** Run a fresh query through the interactive Akuma protocol. To consume a
-   * needs_clarification response, use consumeClarification. */
+  /** Run a fresh query through the interactive Akuma protocol. Answer a
+   * needs_clarification response with consumeClarification or, when its kind is
+   * tenant_stateless, by sending the request that answerClarification builds. */
   async queryInteractive(req: AkumaInteractiveQueryRequest): Promise<AkumaInteractiveQueryResponse> {
     const response = await this.http.post<unknown>("/v1/akuma/queries/interactive", req);
     return parseAkumaInteractiveResponse(response);
   }
 
+  /** Prove SQL that you already have for the tenant of the client's token, which
+   * must have been minted with allowSqlVerify. A proven statement comes back
+   * completed, as a query reply does. executeVerifiedResult runs it, and
+   * executeVerifiedStream does when rowBound.cap is above 1,000. A refused one
+   * comes back abstained with a code. A completed reply that is not for this
+   * request is an INVALID_RESPONSE. Verification is not permission to run SQL that
+   * an end user wrote. */
+  async verifyTenantSql(req: AkumaVerifyTenantSqlRequest): Promise<AkumaInteractiveQueryResponse> {
+    if (!isObject(req) || !nonEmptyString(req.sql) || !nonEmptyString(req.dialect) ||
+        (req.maxRows !== undefined && !integerAtLeast(req.maxRows, 0)) ||
+        (req.rebound !== undefined && !(typeof req.rebound?.receipt === "string" && req.rebound.receipt.startsWith("kzr_v1.")))) {
+      throw new KaizenError("invalid tenant SQL verification request", undefined, "INVALID_REQUEST");
+    }
+    const { sql, dialect, maxRows, execution, rebound } = req;
+    const probe = execution?.rowProbe === true;
+    const zoned = execution?.sessionTimezone === true;
+    const requested = maxRows || DEFAULT_ROW_CAP; // 0 asks for the default too
+    const cap = probe ? requested : Math.min(requested, DEFAULT_ROW_CAP);
+    const response = await this.http.post<unknown>("/v1/akuma/queries/verify", { sql, dialect, maxRows, execution, rebound });
+    const reply = parseAkumaInteractiveResponse(response);
+    // The parser has checked each member and that they match each other. What is
+    // left is that they prove this SQL on the terms of this request.
+    const { tenantScope, rowBound } = reply;
+    // A verification runs nothing, so no transaction can be behind its proof. A
+    // time zone needs the caller's word that the SQL will run in it.
+    const checker = tenantScope && TENANT_SCOPE_CHECKERS[tenantScope.checker];
+    // A re-bound may change only the number after the last LIMIT, to the reply's own.
+    // Nothing may follow that number.
+    const at = sql.lastIndexOf(" LIMIT ");
+    const replaceable = at >= 0 && /^[1-9][0-9]*$/.test(sql.slice(at + " LIMIT ".length));
+    const proven = rebound ? replaceable && `${sql.slice(0, at)} LIMIT ${rowBound?.sqlLimit}` : sql;
+    if (reply.status === "completed" && !(
+      reply.result?.sql === proven && checker && rowBound && reply.scopeSummary &&
+      !checker.dbTxn && (zoned || !checker.sessionTz) &&
+      dialect.toLowerCase() === (checker.mysql ? "mysql" : "postgres") &&
+      rowBound.source === (rebound ? "injected" : "saved") && (rowBound.rebound === true) === (rebound !== undefined) &&
+      rowBound.cap === cap && rowBound.probeRequested === probe)) {
+      throw new KaizenError("completed verification does not match the request", undefined, "INVALID_RESPONSE",
+        undefined, isObject(response) ? response : undefined);
+    }
+    return reply;
+  }
+
   /** Execute an unmodified, tenant-scoped API reply on an idle local connection
-   * to PostgreSQL, MySQL or MariaDB. The reply's checker selects the database. */
+   * to PostgreSQL, MySQL or MariaDB. The reply's checker selects the database. A
+   * reply with a time zone runs in that zone. It needs a pool, or a client that
+   * the runner can close with release() or end().
+   * Prefer executeVerifiedResult, which also says whether the rows are complete.
+   * This method throws KaizenResultTruncatedError when a row probe shows that
+   * they are not. */
   async executeVerified<TRow = Record<string, unknown>>(
     reply: AkumaInteractiveQueryResponse,
     executor: AkumaVerifiedExecutor<TRow>,
     options: AkumaExecuteVerifiedOptions,
   ): Promise<TRow[]> {
+    const { rows } = await this.runVerified(reply, executor, options, ({ rowCap, truncation }) => {
+      if (truncation === "exact") throw new KaizenResultTruncatedError(rowCap as number);
+    });
+    return rows;
+  }
+
+  /** Execute a reply as executeVerified does, and report whether the row cap was
+   * reached. It never returns more than rowCap rows, and refuses a reply whose cap
+   * is above 1,000: executeVerifiedStream runs those. */
+  async executeVerifiedResult<TRow = Record<string, unknown>>(
+    reply: AkumaInteractiveQueryResponse,
+    executor: AkumaVerifiedExecutor<TRow>,
+    options: AkumaExecuteVerifiedOptions,
+  ): Promise<AkumaVerifiedResult<TRow>> {
+    return this.runVerified(reply, executor, options);
+  }
+
+  /** Execute a reply as executeVerifiedResult does and pass the rows to onRows in
+   * batches, so it can run a reply whose row cap is above 1,000. onRows is never
+   * called again after it threw or rejected.
+   *
+   * The rows are final only when the promise resolves. After an error, the last
+   * COMMIT included, discard every batch: write to a temporary name and rename it
+   * once you have the result.
+   *
+   * onRows gets a signal that fires when the run ends early, and must settle then.
+   * One that does not is left behind, and the run rejects with the code
+   * STREAM_SINK_TIMEOUT. Keep it asynchronous: while it blocks the event loop, no
+   * timeout can fire. It must not use the connection of the run.
+   *
+   * Pass a pg pool or client, version 8.21 or later, or a mysql2/promise pool or
+   * connection. After an error a client or connection of yours may be closed. */
+  async executeVerifiedStream<TRow = Record<string, unknown>>(
+    reply: AkumaInteractiveQueryResponse,
+    executor: AkumaStreamExecutor,
+    options: AkumaStreamVerifiedOptions,
+    onRows: (rows: TRow[], signal: AbortSignal) => void | Promise<void>,
+  ): Promise<AkumaStreamResult> {
+    const { batchRows = 1000 } = options ?? {};
+    if (!integerAtLeast(batchRows, 100) || batchRows > 5000) {
+      throw new KaizenError("Invalid batchRows", undefined, "INVALID_REQUEST");
+    }
+    return this.streamVerified(reply, executor, options, onRows, batchRows);
+  }
+
+  // Accepts any positive batchRows, for tests.
+  private async streamVerified<TRow>(
+    reply: AkumaInteractiveQueryResponse,
+    executor: AkumaStreamExecutor,
+    options: AkumaStreamVerifiedOptions,
+    onRows: (rows: TRow[], signal: AbortSignal) => void | Promise<void>,
+    batchRows: number,
+  ): Promise<AkumaStreamResult> {
+    if (typeof onRows !== "function") throw new KaizenError("A sink is required", undefined, "INVALID_REQUEST");
+    const { bound, sql, mysql, tenantId, rlsSetting, timezone, timeoutMs } = this.checkVerified(reply,
+      { ...options, timeoutMs: options?.timeoutMs ?? 30000 });
+    if (!bound) throw new KaizenError("This runner needs a reply with a rowBound", undefined, "INVALID_REQUEST");
+    if (typeof executor === "function") {
+      throw new KaizenError("Export needs a pool or a client, not a function executor.", undefined, "INVALID_REQUEST");
+    }
+    const run = new RowStream(bound, batchRows, timeoutMs, options.signal, onRows);
+    try {
+      run.check(); // before a pool opens a connection for it
+      if (mysql) await streamMySql(run, sql, timeoutMs, executor);
+      else await streamPostgres(run, executor, sql, { timezone, tenantId, rlsSetting });
+    } finally {
+      run.stop();
+    }
+    const truncation = truncationOf(bound, run.fetched);
+    return {
+      rowCount: run.passed, rowCap: bound.cap, truncation,
+      truncated: truncation === "exact" || truncation === "possible",
+    };
+  }
+
+  // Every check that needs no connection.
+  private checkVerified(reply: AkumaInteractiveQueryResponse, options: AkumaExecuteVerifiedOptions) {
+    // The caller still holds the reply while the query runs. Every check and
+    // every count uses this one copy, so a later change cannot lift the cap.
+    const rowBound = reply?.rowBound;
+    const bound = isObject(rowBound) ? Object.freeze({ ...rowBound }) : rowBound;
     const scope = reply?.tenantScope;
+    const checker = validTenantScope(scope);
     if (reply?.status !== "completed" || (reply.code !== undefined && reply.code !== "") ||
         (reply.result?.error !== undefined && reply.result.error !== "") ||
-        !nonEmptyString(reply.result?.sql) || !scope || !validTenantScope(scope) ||
+        !nonEmptyString(reply.result?.sql) || !scope || !checker ||
         (scope.scopedTables === 0 && scope.sharedReferenceTables === 0)) {
       throw new KaizenError("Expected completed SQL with a verified tenant scope", undefined, "INVALID_REQUEST");
     }
+    if (!validReporting(reply)) {
+      throw new KaizenError("Expected a valid reporting receipt and column metadata", undefined, "INVALID_REQUEST");
+    }
+    const expectedHash = options?.expectedReportingContractHash;
+    if (expectedHash !== undefined && reply.reporting?.contractHash !== expectedHash) {
+      throw new KaizenError("The reply was not checked against the expected reporting contract", undefined, "REPORTING_CONTRACT_MISMATCH");
+    }
+    const timezone = reply.reporting?.timezone;
+    const expectedTimezone = options?.expectedTimezone;
+    if (expectedTimezone !== undefined && timezone !== expectedTimezone) {
+      throw new KaizenError("The reply does not have the expected time zone", undefined, "TIMEZONE_MISMATCH");
+    }
+    if (!validRowBound(bound, checker)) {
+      throw new KaizenError("Expected a rowBound that matches the reply's checker", undefined, "INVALID_REQUEST");
+    }
     const sql = singleStatement(reply.result.sql);
-    const mysql = scope.checker === "sql_parser_mysql";
+    // The row bound describes these exact bytes, so nothing may be trimmed.
+    if (bound && sql !== reply.result.sql) {
+      throw new KaizenError("Expected the reply's SQL unchanged", undefined, "INVALID_REQUEST");
+    }
+    const { mysql } = checker;
+    if (reply.scopeSummary !== undefined && !validScopeSummary(reply.scopeSummary)) {
+      throw new KaizenError("Expected the reply's scopeSummary unchanged", undefined, "INVALID_REQUEST");
+    }
+    if (reply.receipt !== undefined &&
+        !validReceipt(reply.receipt, sql, scope.checker, mysql, bound, reply.reporting)) {
+      throw new KaizenError("Expected a receipt that matches the reply", undefined, "INVALID_REQUEST");
+    }
     if (mysql) checkMySqlText(sql);
     const { tenantId, rlsSetting, timeoutMs = 5000 } = options ?? {};
     if (!nonEmptyString(tenantId) || tenantId.includes("\0")) {
@@ -997,29 +1651,58 @@ export class AkumaClient {
     if (scope.rlsArmed && !rlsSetting) {
       throw new KaizenError("rlsSetting is required for a reply verified with RLS", undefined, "INVALID_REQUEST");
     }
-    if (mysql) {
-      if (rlsSetting) throw new KaizenError("rlsSetting is PostgreSQL only", undefined, "INVALID_REQUEST");
-      return executeVerifiedMySql(sql, timeoutMs, executor);
+    if (mysql && rlsSetting) throw new KaizenError("rlsSetting is PostgreSQL only", undefined, "INVALID_REQUEST");
+    return { bound, sql, mysql, tenantId, rlsSetting, timezone, timeoutMs };
+  }
+
+  // check sees the bounded result inside the transaction, so rows it refuses never
+  // reach a callback executor. The result leaves only after the transaction ends.
+  private async runVerified<TRow>(
+    reply: AkumaInteractiveQueryResponse,
+    executor: AkumaVerifiedExecutor<TRow>,
+    options: AkumaExecuteVerifiedOptions,
+    check?: (result: AkumaVerifiedResult<TRow>) => void,
+  ): Promise<AkumaVerifiedResult<TRow>> {
+    const { bound, sql, mysql, tenantId, rlsSetting, timezone, timeoutMs } = this.checkVerified(reply, options);
+    if (bound && bound.cap > DEFAULT_ROW_CAP) {
+      throw new KaizenError(
+        `This runner reads at most ${DEFAULT_ROW_CAP} rows and the reply's cap is ${bound.cap}. Use executeVerifiedStream.`,
+        undefined, "INVALID_REQUEST");
     }
+    const accept = (fetched: TRow[]) => {
+      const result = boundRows(bound, fetched);
+      check?.(result);
+      return result;
+    };
+    if (mysql) return executeVerifiedMySql(sql, timeoutMs, executor, accept);
 
     let releaseErr: Error | boolean | undefined;
-    const run = async (client: AkumaPgClientLike): Promise<TRow[]> => {
+    // Invariants:
+    //  1. PostgreSQL gives a constant such as '2026-03-01' the time zone in which
+    //     it parses the statement. So the SQL is sent as text only, which pg
+    //     parses each time, after the same transaction has set the reply's zone.
+    //  2. A connection that the runner can close is closed when ROLLBACK fails or
+    //     does not end in time. The next user must not get an open transaction.
+    const run = async (client: AkumaPgClientLike, closes: boolean): Promise<AkumaVerifiedResult<TRow>> => {
       try {
         await client.query("BEGIN READ ONLY");
         await client.query("SELECT pg_catalog.set_config('statement_timeout', $1, true)", [timeoutMs + "ms"]);
+        if (timezone !== undefined) await setTimezone((text, values) => client.query(text, values), timezone);
         if (rlsSetting) {
           await client.query("SELECT pg_catalog.set_config($1, $2, true)", [rlsSetting, tenantId]);
         }
-        const { rows, fields } = await client.query<TRow>(sql);
+        const { rows: fetched, fields } = await client.query<TRow>(sql);
         // Row objects keep only the last value of a repeated column name.
         if (fields && new Set(fields.map(field => field.name)).size !== fields.length) {
           throw new KaizenError("Query returned duplicate column names", undefined, "INVALID_RESPONSE");
         }
+        const result = accept(fetched);
         await client.query("COMMIT");
-        return rows;
+        return result;
       } catch (error) {
         try {
-          await client.query("ROLLBACK");
+          const rollback = client.query("ROLLBACK");
+          await (closes ? startCleanup()(rollback) : rollback);
         } catch (rollbackError) {
           // Discard a pooled connection whose transaction state is unknown, and
           // tell callers who own the connection without replacing their error.
@@ -1031,28 +1714,53 @@ export class AkumaClient {
         throw error;
       }
     };
-    if (typeof executor === "function") return executor(client => run(client as AkumaPgClientLike));
-    // pg's Client and PoolClient also expose connect(), but it fails once they
-    // are connected. Of the types with query(), only Pool has totalCount.
-    const target = (executor ?? {}) as Partial<AkumaPgPoolLike & AkumaPgClientLike> & { totalCount?: unknown };
-    const direct = typeof target.query === "function";
-    if (typeof target.connect === "function" && (!direct || typeof target.totalCount === "number")) {
-      const client = await (executor as AkumaPgPoolLike).connect();
-      let rows: TRow[];
+    const refuseZone = (message: string) => new KaizenError(message, undefined, "INVALID_REQUEST");
+    if (typeof executor === "function") {
+      if (timezone !== undefined) throw refuseZone("a time zone reply requires a pool or a client, not a function executor");
+      return runCallback(executor, client => run(client as AkumaPgClientLike, false));
+    }
+    if (isPgPool(executor)) {
+      const client: AkumaPgClientLike & Partial<Record<"on" | "off", (event: "error", listener: () => void) => unknown>> =
+        await executor.connect();
+      // pg reports a lost connection with an event too, which ends the process
+      // when nothing listens. The query that fails tells the caller.
+      const lost = () => undefined;
+      client.on?.("error", lost);
       try {
-        rows = await run(client);
-      } catch (error) {
+        let result: AkumaVerifiedResult<TRow>;
         try {
-          client.release?.(releaseErr);
-        } catch {
-          // The query error explains the failure. Keep it.
+          if (timezone !== undefined && typeof client.release !== "function") {
+            throw refuseZone("a time zone reply requires a pool whose clients have release()");
+          }
+          result = await run(client, true);
+        } catch (error) {
+          try {
+            client.release?.(releaseErr);
+          } catch {
+            // The query error explains the failure. Keep it.
+          }
+          throw error;
         }
+        client.release?.();
+        return result;
+      } finally {
+        client.off?.("error", lost);
+      }
+    }
+    if (typeof (executor as Partial<AkumaPgClientLike> | null)?.query === "function") {
+      const client = executor as AkumaPgClientLike;
+      // The caller of a reply without a zone closes its own client, as before.
+      if (timezone === undefined) return run(client, false);
+      if (typeof client.release !== "function" && typeof client.end !== "function") {
+        throw refuseZone("a time zone reply requires a client with release() or end()");
+      }
+      try {
+        return await run(client, true);
+      } catch (error) {
+        if (releaseErr) await closeClient(client, releaseErr);
         throw error;
       }
-      client.release?.();
-      return rows;
     }
-    if (direct) return run(executor as AkumaPgClientLike);
     throw new KaizenError("Invalid PostgreSQL executor", undefined, "INVALID_REQUEST");
   }
 
@@ -1063,6 +1771,10 @@ export class AkumaClient {
   async consumeClarification(req: AkumaInteractiveConsumeRequest): Promise<AkumaInteractiveQueryResponse> {
     if (!req || typeof req.clarificationToken !== "string" || req.clarificationToken.trim().length === 0) {
       throw new KaizenError("clarificationToken is required", undefined, "INVALID_REQUEST");
+    }
+    if (isStatelessToken(req.clarificationToken)) {
+      throw new KaizenError("This clarification is stateless. Answer it with answerClarification and queryInteractive",
+        undefined, "INVALID_REQUEST");
     }
     if (typeof req.optionId !== "string" || req.optionId.trim().length === 0) {
       throw new KaizenError("optionId is required", undefined, "INVALID_REQUEST");
@@ -1076,6 +1788,7 @@ export class AkumaClient {
       {
         clarificationToken: req.clarificationToken,
         optionId: req.optionId,
+        ...(req.execution !== undefined && { execution: req.execution }),
       },
       { "Idempotency-Key": req.idempotencyKey },
     );
@@ -1182,22 +1895,236 @@ export class AkumaClient {
     return parseTenantPolicy(await this.http.get(tenantPath(sourceId, "tenant-policy")));
   }
 
-  async upsertTenantPolicy(sourceId: string, policy: AkumaTenantPolicyInput): Promise<AkumaSourceTenantPolicy> {
+  /** Replace the policy, which invalidates earlier tenant tokens. `expectedRevision`
+   * is the `policyRevision` that was read, and 0 means that the source has no policy.
+   * When it is not the live one, the error is HTTP 409 with `code:
+   * tenant_policy_conflict` and nothing changes: read the policy again. A server
+   * without this check returns HTTP 400. Do not send the policy again without it. */
+  async upsertTenantPolicy(
+    sourceId: string, policy: AkumaTenantPolicyInput, options: { expectedRevision?: number } = {},
+  ): Promise<AkumaSourceTenantPolicy> {
     const path = tenantPath(sourceId, "tenant-policy");
-    if (!validTenantPolicy(policy)) {
-      throw new KaizenError("invalid tenant policy", undefined, "INVALID_REQUEST");
+    const body = writablePolicy(policy);
+    if (!isObject(options) || (options.expectedRevision !== undefined && !isRevision(options.expectedRevision, 0))) {
+      throw new KaizenError("invalid expectedRevision", undefined, "INVALID_REQUEST");
     }
-    // Only send writable fields, even when the caller passes a previously read policy.
-    const { mode, tenantColumn, tenantValueType, rlsSessionSetting, allowedTables,
-      sharedReferenceTables, tenantSchemaPrefix, sharedReferenceSchemas } = policy;
-    return parseTenantPolicy(await this.http.request("PUT", path, {
-      mode, tenantColumn, tenantValueType, rlsSessionSetting, allowedTables,
-      sharedReferenceTables, tenantSchemaPrefix, sharedReferenceSchemas,
-    }));
+    return parseTenantPolicy(await this.http.request("PUT", path, { ...body, expectedRevision: options.expectedRevision }));
+  }
+
+  /** Check a policy as upsertTenantPolicy would, and store nothing: tokens stay
+   * valid. The problems of an invalid policy with `tableScopes` are in the
+   * error's `data`. */
+  async validateTenantPolicy(sourceId: string, policy: AkumaTenantPolicyInput): Promise<AkumaTenantPolicyValidation> {
+    const path = tenantPath(sourceId, "tenant-policy/validate");
+    const result = await this.http.post<unknown>(path, writablePolicy(policy));
+    if (!isObject(result) || result.valid !== true || !validReturnedPolicy(result.policy) ||
+        !Array.isArray(result.resolution) || !Array.from(result.resolution).every(validTableResolution) ||
+        !validPolicyWarnings(result.warnings)) {
+      throw new KaizenError("invalid tenant policy validation response", undefined, "INVALID_RESPONSE");
+    }
+    return result as unknown as AkumaTenantPolicyValidation;
   }
 
   async deleteTenantPolicy(sourceId: string): Promise<void> {
     await this.http.deleteNoContent(tenantPath(sourceId, "tenant-policy"));
+  }
+
+  /** List the policies that were live, the newest first. `before` is the `nextBefore`
+   * of the previous page. */
+  async listTenantPolicyVersions(
+    sourceId: string, options: { limit?: number; before?: number } = {},
+  ): Promise<AkumaTenantPolicyVersionList> {
+    const path = tenantPath(sourceId, "tenant-policy/versions");
+    if (!isObject(options) || (options.limit !== undefined && (!integerAtLeast(options.limit, 1) || options.limit > 100)) ||
+        (options.before !== undefined && !isRevision(options.before, 1))) {
+      throw new KaizenError("invalid tenant policy versions page", undefined, "INVALID_REQUEST");
+    }
+    const params = new URLSearchParams();
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    if (options.before !== undefined) params.set("before", String(options.before));
+    const query = params.toString();
+    const page = await this.http.get<unknown>(query ? `${path}?${query}` : path);
+    if (!isObject(page) || !Array.isArray(page.versions) || !page.versions.every(validPolicyVersion) ||
+        (page.nextBefore !== undefined && !integerAtLeast(page.nextBefore, 1))) {
+      throw new KaizenError("invalid tenant policy versions response", undefined, "INVALID_RESPONSE");
+    }
+    return page as unknown as AkumaTenantPolicyVersionList;
+  }
+
+  /** Read one version with its policy. */
+  async getTenantPolicyVersion(sourceId: string, revision: number): Promise<AkumaTenantPolicyVersion> {
+    const version = await this.http.get<unknown>(versionPath(sourceId, revision));
+    if (!validPolicyVersion(version) || version.policyRevision !== revision ||
+        (version.policy === undefined) !== (version.event === "deleted")) {
+      throw new KaizenError("invalid tenant policy version response", undefined, "INVALID_RESPONSE");
+    }
+    return version;
+  }
+
+  /** List what changes from one policy to the other. */
+  async diffTenantPolicyVersions(sourceId: string, from: AkumaPolicyDiffSide, to: AkumaPolicyDiffSide): Promise<AkumaPolicyDiff> {
+    const path = tenantPath(sourceId, "tenant-policy/versions/diff");
+    if (![from, to].every((side) => side === "live" || side === "draft" || isRevision(side, 1))) {
+      throw new KaizenError("invalid tenant policy versions to compare", undefined, "INVALID_REQUEST");
+    }
+    const query = new URLSearchParams({ from: String(from), to: String(to) });
+    const diff = await this.http.get<unknown>(`${path}?${query}`);
+    if (!isObject(diff) || diff.from !== String(from) || diff.to !== String(to) ||
+        !Array.isArray(diff.changes) || !diff.changes.every(validPolicyChange)) {
+      throw new KaizenError("invalid tenant policy diff response", undefined, "INVALID_RESPONSE");
+    }
+    return diff as unknown as AkumaPolicyDiff;
+  }
+
+  /** Make the policy of an earlier version the live one. It is stored as a new
+   * revision, so every earlier tenant token becomes invalid. The reporting contract
+   * stays as it is. When a revision in the request is not the live one, the error is
+   * HTTP 409 and nothing changes: read both again. */
+  async restoreTenantPolicyVersion(
+    sourceId: string, revision: number, request: AkumaRestoreTenantPolicyRequest,
+  ): Promise<AkumaRestoredTenantPolicy> {
+    const path = versionPath(sourceId, revision, "/restore");
+    const body = reviewedWrite(request);
+    if (!body || (request.clearTableScopes !== undefined && typeof request.clearTableScopes !== "boolean")) {
+      throw new KaizenError("invalid tenant policy restore request", undefined, "INVALID_REQUEST");
+    }
+    const restored = parseTenantPolicy(await this.http.post(path, { ...body, clearTableScopes: request.clearTableScopes })) as AkumaRestoredTenantPolicy;
+    if (restored.tokensInvalidated !== true || restored.restoredFromRevision !== revision || !restored.warnings ||
+        !validContractIdentity(restored.contractKept)) {
+      throw new KaizenError("invalid tenant policy restore response", undefined, "INVALID_RESPONSE");
+    }
+    return restored;
+  }
+
+  /** Read the source's draft, and check it against what is live now. A source without
+   * a draft is a 404. */
+  async getTenantPolicyDraft(sourceId: string): Promise<AkumaTenantPolicyDraft> {
+    return parsePolicyDraft(await this.http.get(tenantPath(sourceId, "tenant-policy/draft")));
+  }
+
+  /** Store the source's draft, or replace it. The live policy does not change. A policy
+   * that breaks the rules is stored, and the `problems` of the draft say why it cannot
+   * be activated. */
+  async setTenantPolicyDraft(sourceId: string, draft: AkumaTenantPolicyDraftInput): Promise<AkumaTenantPolicyDraft> {
+    const path = tenantPath(sourceId, "tenant-policy/draft");
+    return parsePolicyDraft(await this.http.request("PUT", path, writableDraft(draft)));
+  }
+
+  async deleteTenantPolicyDraft(sourceId: string): Promise<void> {
+    await this.http.deleteNoContent(tenantPath(sourceId, "tenant-policy/draft"));
+  }
+
+  /** Make the draft the live policy, with what it says about the reporting contract,
+   * and discard it. Every earlier tenant token becomes invalid. When the draft or a
+   * revision in the request is not the current one, the error is HTTP 409 and nothing
+   * changes: read them again. */
+  async activateTenantPolicyDraft(
+    sourceId: string, request: AkumaActivateTenantPolicyDraftRequest,
+  ): Promise<AkumaActivatedTenantPolicy> {
+    const path = tenantPath(sourceId, "tenant-policy/draft/activate");
+    const body = reviewedWrite(request);
+    if (!body || !nonEmptyString(request.draftId) || !isDigest(request.draftDigest)) {
+      throw new KaizenError("invalid tenant policy activation request", undefined, "INVALID_REQUEST");
+    }
+    const { draftId, draftDigest } = request;
+    const activated = parseTenantPolicy(await this.http.post(path, { draftId, draftDigest, ...body })) as AkumaActivatedTenantPolicy;
+    if (activated.tokensInvalidated !== true || !activated.warnings || !validContractIdentity(activated.reportingContract)) {
+      throw new KaizenError("invalid tenant policy activation response", undefined, "INVALID_RESPONSE");
+    }
+    return activated;
+  }
+
+  /** Read the source's reporting contract with an owner's key. A source without one is a 404. */
+  async getReportingContract(sourceId: string): Promise<AkumaSourceReportingContract> {
+    return parseReportingContract(await this.http.get(tenantPath(sourceId, "reporting-contract")));
+  }
+
+  /** Store a contract, which every later tenant answer of the source must satisfy.
+   * `expectedRevision` makes the write conditional, and 0 means that none is stored.
+   * The problems of an invalid contract are in the error's `data`. */
+  async setReportingContract(
+    sourceId: string, contract: AkumaReportingContract, options: { expectedRevision?: number } = {},
+  ): Promise<AkumaSourceReportingContract> {
+    const path = tenantPath(sourceId, "reporting-contract");
+    const expectedRevision = options?.expectedRevision;
+    if (!isObject(contract) || (expectedRevision !== undefined && !integerAtLeast(expectedRevision, 0))) {
+      throw new KaizenError("invalid reporting contract request", undefined, "INVALID_REQUEST");
+    }
+    return parseReportingContract(await this.http.request("PUT", path, { contract, expectedRevision }));
+  }
+
+  /** Remove the contract. Later tenant answers are not checked against one. */
+  async deleteReportingContract(sourceId: string): Promise<void> {
+    await this.http.deleteNoContent(tenantPath(sourceId, "reporting-contract"));
+  }
+
+  /** Check a contract against the source's schema and tenant policy, and store nothing. */
+  async validateReportingContract(sourceId: string, contract: AkumaReportingContract): Promise<AkumaReportingContractValidation> {
+    const path = tenantPath(sourceId, "reporting-contract/validate");
+    if (!isObject(contract)) {
+      throw new KaizenError("invalid reporting contract request", undefined, "INVALID_REQUEST");
+    }
+    const result = await this.http.post<unknown>(path, { contract });
+    if (!isObject(result) || result.valid !== true || !validContractResult(result)) {
+      throw new KaizenError("invalid reporting contract validation response", undefined, "INVALID_RESPONSE");
+    }
+    return result as unknown as AkumaReportingContractValidation;
+  }
+
+  /** Run checks against the source's stored tenant policy, or against another one that `target`
+   * names, with an owner's key. Nothing is stored, and no SQL runs on any database. A report that comes back says nothing
+   * by itself: read `summary.state`. The problems of a refused request are in the error's `data`. A
+   * large run can take up to 40 seconds, longer than the default timeout of the client. */
+  async replayPolicy(sourceId: string, request: AkumaPolicyReplayRequest): Promise<AkumaPolicyReplayReport> {
+    const path = tenantPath(sourceId, "policy-replay");
+    const { body, asked } = replayRequest(request, writablePolicy);
+    return parseReplayReport(await this.http.post(path, body), asked);
+  }
+
+  /** Run checks against a schema, a policy and a reporting contract that the request brings. The
+   * bundle is sent to Kaizen for the run and is not stored. */
+  async evaluatePolicyReplay(bundle: AkumaPolicyReplayBundle): Promise<AkumaPolicyReplayReport> {
+    const { body, asked } = replayBundle(bundle, writablePolicy);
+    return parseReplayReport(await this.http.post("/v1/akuma/policy-replay/evaluate", body), asked);
+  }
+
+  /** The engine that runs the checks on the server. */
+  async getPolicyReplayEngine(): Promise<AkumaPolicyReplayEngine> {
+    return parseReplayEngine(await this.http.get("/v1/akuma/policy-replay/engine"));
+  }
+
+  /** Every check that is saved for the source, in the order of their keys. */
+  async listPolicyTestCases(sourceId: string): Promise<AkumaSavedPolicyTestCase[]> {
+    return parseSavedCases(await this.http.get(tenantPath(sourceId, "policy-test-cases")));
+  }
+
+  /** Keep a check with the source. A `caseKey` that is saved already is replaced. Whether its SQL
+   * can be verified is not asked, so you can save one that must be refused. */
+  async savePolicyTestCase(sourceId: string, input: AkumaSavedPolicyTestCaseInput): Promise<AkumaSavedPolicyTestCase> {
+    const path = tenantPath(sourceId, "policy-test-cases");
+    return parseSavedCase(await this.http.post(path, savedCase(input, true)));
+  }
+
+  /** Read one saved check by its `id`. */
+  async getPolicyTestCase(sourceId: string, caseId: string): Promise<AkumaSavedPolicyTestCase> {
+    return parseSavedCase(await this.http.get(testCasePath(sourceId, caseId)));
+  }
+
+  /** Replace all of a saved check but its `caseKey`, which can be left out and cannot change. */
+  async updatePolicyTestCase(
+    sourceId: string, caseId: string, input: Omit<AkumaSavedPolicyTestCaseInput, "caseKey"> & { caseKey?: string },
+  ): Promise<AkumaSavedPolicyTestCase> {
+    const path = testCasePath(sourceId, caseId);
+    return parseSavedCase(await this.http.request("PUT", path, savedCase(input, false)));
+  }
+
+  async deletePolicyTestCase(sourceId: string, caseId: string): Promise<void> {
+    await this.http.deleteNoContent(testCasePath(sourceId, caseId));
+  }
+
+  /** Delete every saved check of the source. */
+  async deleteAllPolicyTestCases(sourceId: string): Promise<void> {
+    await this.http.deleteNoContent(tenantPath(sourceId, "policy-test-cases?confirm=all"));
   }
 
   async mintTenantToken(sourceId: string, req: AkumaTenantTokenRequest): Promise<AkumaTenantTokenResponse> {
@@ -1205,14 +2132,21 @@ export class AkumaClient {
     if (!isObject(req) ||
         !((nonEmptyString(req.tenantValue) && req.tenantSchema === undefined) ||
           (nonEmptyString(req.tenantSchema) && req.tenantValue === undefined)) ||
-        (req.ttlSeconds !== undefined && (!integerAtLeast(req.ttlSeconds, 60) || req.ttlSeconds > 86400))) {
+        (req.ttlSeconds !== undefined && (!integerAtLeast(req.ttlSeconds, 60) || req.ttlSeconds > 86400)) ||
+        (req.timezone !== undefined && !validTimezone(req.timezone)) ||
+        (req.allowSqlVerify !== undefined && typeof req.allowSqlVerify !== "boolean") ||
+        (req.exportMaxRows !== undefined && (!integerAtLeast(req.exportMaxRows, DEFAULT_ROW_CAP + 1) || req.exportMaxRows > 100000))) {
       throw new KaizenError("invalid tenant token request", undefined, "INVALID_REQUEST");
     }
-    const { tenantValue, tenantSchema, ttlSeconds } = req;
-    const token = await this.http.post<unknown>(path, { tenantValue, tenantSchema, ttlSeconds });
+    const { tenantValue, tenantSchema, ttlSeconds, timezone, allowSqlVerify, exportMaxRows } = req;
+    // Sent only when they are set, because an older server refuses the members.
+    const token = await this.http.post<unknown>(path, {
+      tenantValue, tenantSchema, ttlSeconds, timezone, allowSqlVerify: allowSqlVerify || undefined, exportMaxRows,
+    });
     if (!isObject(token) || typeof token.token !== "string" || !token.token.startsWith("kzt_v1.") ||
         missingStringField(token, ["sourceId", "expiresAt"]) ||
-        !integerAtLeast(token.policyRevision, 1) || (token.mode !== "column_scope" && token.mode !== "schema_per_tenant")) {
+        !integerAtLeast(token.policyRevision, 1) || (token.mode !== "column_scope" && token.mode !== "schema_per_tenant") ||
+        token.timezone !== timezone || token.exportMaxRows !== exportMaxRows) {
       throw new KaizenError("invalid tenant token response", undefined, "INVALID_RESPONSE");
     }
     return token as unknown as AkumaTenantTokenResponse;
