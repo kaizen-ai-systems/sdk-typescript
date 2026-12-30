@@ -1,6 +1,6 @@
 {
   "name": "@kaizen-ai-systems/sdk",
-  "version": "0.27.2",
+  "version": "0.28.0",
   "description": "Official TypeScript SDK for Kaizen AI Systems - Akuma, Enzan, Sōzō",
   "main": "dist/index.js",
   "module": "dist/index.mjs",
