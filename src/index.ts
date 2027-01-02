@@ -125,6 +125,12 @@ export type {
   AkumaListUnansweredQuestionsRequest,
   AkumaUnansweredQuestion,
   AkumaUnansweredQuestionsResponse,
+  AkumaListSuggestionsRequest,
+  AkumaSuggestion,
+  AkumaReasonTotal,
+  AkumaSuggestionsResponse,
+  AkumaInventoryTable,
+  AkumaSchemaInventory,
   AkumaTenantScopeReceipt,
   AkumaReportingReceipt,
   AkumaColumnMetadata,
@@ -168,6 +174,23 @@ export type {
   QueryMode,
   SQLDialect,
 } from "./types/akuma";
+
+export { assertNever, matchStatus } from "./types/tenant";
+export type {
+  KaiAbstained,
+  KaiAbstentionCode,
+  KaiAskOptions,
+  KaiAskResult,
+  KaiCompleted,
+  KaiDatabase,
+  KaiDialect,
+  KaiGuardResult,
+  KaiMySqlPool,
+  KaiNeedsClarification,
+  KaiPgPool,
+  KaiRejected,
+  KaiTenant,
+} from "./types/tenant";
 
 export type {
   AlertType,

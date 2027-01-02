@@ -79,6 +79,9 @@ import {
   AkumaTenantTokenResponse,
   AkumaListUnansweredQuestionsRequest,
   AkumaUnansweredQuestionsResponse,
+  AkumaListSuggestionsRequest,
+  AkumaSuggestionsResponse,
+  AkumaSchemaInventory,
   AkumaProvenance,
   AkumaProvenanceFilter,
   AkumaProvenanceJoin,
@@ -513,7 +516,7 @@ function pathSegment(id: string, name: string): string {
   return encodeURIComponent(id);
 }
 
-function tenantPath(sourceId: string, resource: string): string {
+export function tenantPath(sourceId: string, resource: string): string {
   return `/v1/akuma/sources/${pathSegment(sourceId, "sourceId")}/${resource}`;
 }
 
@@ -617,6 +620,30 @@ function validUnansweredQuestions(value: unknown): value is AkumaUnansweredQuest
       (q.samplePrompt === null || (!q.scoped && typeof q.samplePrompt === "string")));
 }
 
+function validSuggestionDays(value: unknown): value is number {
+  return integerAtLeast(value, 1) && value <= 30;
+}
+
+function validSuggestions(value: unknown, days: number | undefined): value is AkumaSuggestionsResponse {
+  return isObject(value) && nonEmptyString(value.sourceId) && nonEmptyString(value.since) &&
+    validSuggestionDays(value.days) && (days === undefined || value.days === days) &&
+    typeof value.subjectsSuppressed === "boolean" && typeof value.truncated === "boolean" &&
+    Array.isArray(value.signals) && !(value.subjectsSuppressed && value.signals.length > 0) &&
+    value.signals.every((signal) => isObject(signal) && integerAtLeast(signal.events, 1) &&
+      ["reason", "schema", "table", "lastSeenDay", "action"].every((name) => nonEmptyString(signal[name])) &&
+      typeof signal.column === "string" && typeof signal.detail === "string") &&
+    Array.isArray(value.reasonTotals) &&
+    value.reasonTotals.every((total) => isObject(total) && nonEmptyString(total.reason) && integerAtLeast(total.events, 1));
+}
+
+function validSchemaInventory(value: unknown): value is AkumaSchemaInventory {
+  return isObject(value) && nonEmptyString(value.sourceId) && nonEmptyString(value.dialect) &&
+    integerAtLeast(value.schemaRevision, 0) && Array.isArray(value.tables) &&
+    value.tables.every((table) => isObject(table) && nonEmptyString(table.name) &&
+      (table.servedAs === undefined || nonEmptyString(table.servedAs)) &&
+      Array.isArray(table.columns) && table.columns.every(nonEmptyString));
+}
+
 /** What each checker says: the SQL's database, whether the server ran it in a
  * transaction, whether it needs the reply's time zone, and whether its limit asks
  * for one row past the cap. */
@@ -642,6 +669,13 @@ function tenantScopeChecker(value: unknown): TenantScopeChecker | undefined {
     ? TENANT_SCOPE_CHECKERS[value as AkumaTenantScopeReceipt["checker"]] : undefined;
 }
 
+/** Whether a checker is the plain one of its database: no server transaction, no
+ * time zone and no row probe. */
+export function isPlainChecker(value: unknown, mysql: boolean): boolean {
+  const checker = tenantScopeChecker(value);
+  return checker?.mysql === mysql && !checker.dbTxn && !checker.sessionTz && !checker.rowProbe;
+}
+
 /** The parsed checker of a valid receipt. The mode alone decides rlsArmed. An armed
  * setting needs a transaction, but the server also runs SQL in one without arming
  * a setting. */
@@ -657,7 +691,7 @@ function validTenantScope(value: unknown): TenantScopeChecker | undefined {
 
 // The largest cap a request gets without declaring the row probe, and the most
 // rows the buffered runners hold in memory.
-const DEFAULT_ROW_CAP = 1000;
+export const DEFAULT_ROW_CAP = 1000;
 
 /** Whether a reply's row bound is one the server issues with its checker. Only a
  * reply without a probe may omit it. */
@@ -912,7 +946,7 @@ const MYSQL_MULTI_STATEMENTS = 1 << 16;
 // Drivers using the simple query protocol run every statement in the text, so a
 // second one could end the read-only transaction. Refuse any semicolon that is
 // not a single terminator, including one inside a literal.
-function singleStatement(text: string): string {
+export function singleStatement(text: string): string {
   const sql = text.trim().replace(/;$/, "").trim();
   if (sql === "" || sql.includes(";")) {
     throw new KaizenError("Expected exactly one SQL statement", undefined, "INVALID_REQUEST");
@@ -1437,6 +1471,25 @@ function parseAkumaInteractiveResponse(response: unknown): AkumaInteractiveQuery
     }
   }
   return normalized;
+}
+
+/** Sends a mint request as it is and checks the reply. mintTenantToken checks the
+ * request first. kai.tenant() leaves the tenant's value to the server. */
+export async function requestTenantToken(
+  http: HttpClient, path: string, req: AkumaTenantTokenRequest,
+): Promise<AkumaTenantTokenResponse> {
+  const { tenantValue, tenantSchema, ttlSeconds, timezone, allowSqlVerify, exportMaxRows } = req;
+  // Sent only when they are set, because an older server refuses the members.
+  const token = await http.post<unknown>(path, {
+    tenantValue, tenantSchema, ttlSeconds, timezone, allowSqlVerify: allowSqlVerify || undefined, exportMaxRows,
+  });
+  if (!isObject(token) || typeof token.token !== "string" || !token.token.startsWith("kzt_v1.") ||
+      missingStringField(token, ["sourceId", "expiresAt"]) ||
+      !integerAtLeast(token.policyRevision, 1) || (token.mode !== "column_scope" && token.mode !== "schema_per_tenant") ||
+      token.timezone !== timezone || token.exportMaxRows !== exportMaxRows) {
+    throw new KaizenError("invalid tenant token response", undefined, "INVALID_RESPONSE");
+  }
+  return token as unknown as AkumaTenantTokenResponse;
 }
 
 export class AkumaClient {
@@ -2138,18 +2191,7 @@ export class AkumaClient {
         (req.exportMaxRows !== undefined && (!integerAtLeast(req.exportMaxRows, DEFAULT_ROW_CAP + 1) || req.exportMaxRows > 100000))) {
       throw new KaizenError("invalid tenant token request", undefined, "INVALID_REQUEST");
     }
-    const { tenantValue, tenantSchema, ttlSeconds, timezone, allowSqlVerify, exportMaxRows } = req;
-    // Sent only when they are set, because an older server refuses the members.
-    const token = await this.http.post<unknown>(path, {
-      tenantValue, tenantSchema, ttlSeconds, timezone, allowSqlVerify: allowSqlVerify || undefined, exportMaxRows,
-    });
-    if (!isObject(token) || typeof token.token !== "string" || !token.token.startsWith("kzt_v1.") ||
-        missingStringField(token, ["sourceId", "expiresAt"]) ||
-        !integerAtLeast(token.policyRevision, 1) || (token.mode !== "column_scope" && token.mode !== "schema_per_tenant") ||
-        token.timezone !== timezone || token.exportMaxRows !== exportMaxRows) {
-      throw new KaizenError("invalid tenant token response", undefined, "INVALID_RESPONSE");
-    }
-    return token as unknown as AkumaTenantTokenResponse;
+    return requestTenantToken(this.http, path, req);
   }
 
   async listUnansweredQuestions(
@@ -2170,6 +2212,30 @@ export class AkumaClient {
     const result = await this.http.get<unknown>(query ? `${path}?${query}` : path);
     if (!validUnansweredQuestions(result)) {
       throw new KaizenError("invalid unanswered questions response", undefined, "INVALID_RESPONSE");
+    }
+    return result;
+  }
+
+  /** What tenant queries were refused on or filtered on, with what to do about it now. */
+  async listSuggestions(sourceId: string, filters: AkumaListSuggestionsRequest = {}): Promise<AkumaSuggestionsResponse> {
+    const path = tenantPath(sourceId, "suggestions");
+    if (!isObject(filters) || (filters.days !== undefined && !validSuggestionDays(filters.days))) {
+      throw new KaizenError("invalid suggestions filters", undefined, "INVALID_REQUEST");
+    }
+    const { days } = filters;
+    const result = await this.http.get<unknown>(days === undefined ? path : `${path}?days=${days}`);
+    if (!validSuggestions(result, days)) {
+      throw new KaizenError("invalid suggestions response", undefined, "INVALID_RESPONSE");
+    }
+    return result;
+  }
+
+  /** The names of a source's stored tables and columns. The API reads what is stored and opens
+   * no connection to the database. */
+  async getSchemaInventory(sourceId: string): Promise<AkumaSchemaInventory> {
+    const result = await this.http.get<unknown>(tenantPath(sourceId, "schema-inventory"));
+    if (!validSchemaInventory(result)) {
+      throw new KaizenError("invalid schema inventory response", undefined, "INVALID_RESPONSE");
     }
     return result;
   }
@@ -2275,7 +2341,11 @@ export class AkumaClient {
     return this.http.post<AkumaExplainResponse>("/v1/akuma/explain", { sql });
   }
 
-  /** Persist a manual schema source for Akuma query generation */
+  /** Persist a manual schema source for Akuma query generation. To replace the schema of a
+   * source that has a tenant policy, set `expectedTenantPolicyRevision`, and `tenantPolicy`
+   * when the policy changes with it. An error with a status from 400 to 499 means that nothing
+   * was written. After any other error the outcome is unknown: read the policy again before
+   * you repeat the request. */
   async setSchema(schema: AkumaSchemaRequest): Promise<AkumaSchemaResponse> {
     return this.http.post<AkumaSchemaResponse>("/v1/akuma/schema", schema);
   }

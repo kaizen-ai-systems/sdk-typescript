@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AkumaClient } from "../clients/akuma";
 import { HttpClient } from "../core/http";
 import { KaizenAuthError, KaizenError, KaizenRateLimitError } from "../core/errors";
 
@@ -217,9 +218,171 @@ describe("HttpClient", () => {
       "https://example.com/x",
       expect.objectContaining({
         headers: expect.objectContaining({
-          "User-Agent": "kaizen-typescript/0.28.0",
+          "User-Agent": "kaizen-typescript/0.30.0",
         }),
       }),
     );
   });
+
+  it("reads the status of an error whose body is null", async () => {
+    fetchMock.mockResolvedValue(mockResponse(null, 401));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new HttpClient({ baseUrl: "https://example.com", apiKey: "k" });
+    await expect(client.get("/x")).rejects.toMatchObject({ name: KaizenAuthError.name, status: 401, message: "Request failed" });
+  });
+
+  it("sendWith uses the settings it is given and stops at the caller's signal", async () => {
+    fetchMock.mockImplementation(async () => mockResponse({ ok: true }, 200));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new HttpClient({ baseUrl: "https://example.com", apiKey: "k" });
+    const settings = client.settings();
+    client.setApiKey("k2");
+    client.setBaseUrl("https://other.example.com");
+    const abort = new AbortController();
+    const removed = vi.spyOn(abort.signal, "removeEventListener");
+    expect(await client.sendWith(settings, "token", "/x", { a: 1 }, { signal: abort.signal })).toEqual({ status: 200, body: { ok: true } });
+    expect(fetchMock).toHaveBeenCalledWith("https://example.com/x", expect.objectContaining({
+      method: "POST", body: '{"a":1}', headers: expect.objectContaining({ Authorization: "Bearer token" }),
+    }));
+    expect(removed).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockImplementation((_url: string, { signal }: { signal: AbortSignal }) => new Promise((_resolve, reject) => {
+      const abortError = () => reject(new DOMException("aborted", "AbortError"));
+      if (signal.aborted) abortError();
+      signal.addEventListener("abort", abortError);
+    }));
+    const open = client.sendWith(settings, "token", "/x", {}, { signal: abort.signal });
+    abort.abort();
+    await expect(open).rejects.toMatchObject({ code: "CANCELED" });
+    await expect(client.sendWith(settings, "token", "/x", {}, { signal: abort.signal })).rejects.toMatchObject({ code: "CANCELED" });
+  });
+
+  it("sendWith gives the body of a 200 alone, and the other methods that of every status below 400", async () => {
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new HttpClient({ baseUrl: "https://example.com", apiKey: "k" });
+    const send = () => client.sendWith(client.settings(), "token", "/x", {});
+    for (const status of [200, 201, 202, 299, 302]) {
+      fetchMock.mockImplementation(async () => mockResponse({ ok: true }, status));
+      expect(await send()).toEqual({ status, body: status === 200 ? { ok: true } : undefined });
+      expect(fetchMock.mock.lastCall?.[1]).toHaveProperty("redirect", "manual");
+      expect(await client.post("/x", {})).toEqual({ ok: true });
+      expect(await client.get("/x")).toEqual({ ok: true });
+      expect(fetchMock.mock.lastCall?.[1]).not.toHaveProperty("redirect");
+    }
+    fetchMock.mockImplementation(async () => new Response(null, { status: 204 }));
+    expect(await send()).toEqual({ status: 204, body: undefined });
+    expect(await client.deleteNoContent("/x")).toBeUndefined();
+  });
+
+  it("sendWith waits for no body of another status, and ends that request", async () => {
+    const signals: AbortSignal[] = [];
+    const client = new HttpClient({ baseUrl: "https://example.com", apiKey: "k" });
+    for (const status of [202, 200]) {
+      vi.stubGlobal("fetch", async (_url: string, { signal }: { signal: AbortSignal }) => {
+        signals.push(signal);
+        return new Response(status === 200 ? "{}" : new ReadableStream(), { status }); // the second one never ends
+      });
+      expect(await client.sendWith(client.settings(), "token", "/x", {})).toEqual({ status, body: status === 200 ? {} : undefined });
+    }
+    expect(signals.map(signal => signal.aborted)).toEqual([true, false]);
+  });
+
+  it("sendWith tells of a 401 before it reads the body, and of no other status", async () => {
+    const client = new HttpClient({ baseUrl: "https://example.com", apiKey: "k" });
+    for (const status of [200, 202, 400, 401, 403, 500]) {
+      const events: string[] = [];
+      vi.stubGlobal("fetch", async () => new Response(new ReadableStream({
+        pull(controller) { events.push("read"); controller.error(new TypeError("terminated")); },
+      }, { highWaterMark: 0 }), { status }));
+      const sent = client.sendWith(client.settings(), "token", "/x", {}, { refused: () => { events.push("refused"); } });
+      await sent.catch((error: KaizenError) => { events.push(error.code ?? ""); });
+      expect(events, `${status}`).toEqual(status === 202 ? [] : [...(status === 401 ? ["refused"] : []), "read", "NETWORK"]);
+    }
+  });
+
+  // What fetch throws in the middle of a body, and what another fetch could throw there.
+  it.each([["a TypeError", new TypeError("terminated")], ["another error", new Error("socket hang up")]])(
+    "sendWith throws a refusal without its body when statusDecides, and no status otherwise: %s", async (_, broken) => {
+      const client = new HttpClient({ baseUrl: "https://example.com", apiKey: "k" });
+      const headers = { "X-Request-ID": "req-1", "Retry-After": "5" };
+      for (const status of [200, 400, 401, 403, 404, 429, 500, 503, 599]) {
+        vi.stubGlobal("fetch", async () => new Response(new ReadableStream({
+          start(controller) { controller.enqueue(new TextEncoder().encode('{"error":"half of a te')); },
+          pull(controller) { controller.error(broken); },
+        }), { status, headers }));
+        const send = (statusDecides?: boolean) => client.sendWith(client.settings(), "token", "/x", {}, { statusDecides })
+          .catch((error: unknown) => error);
+        const lost = { message: broken.message, status: undefined, code: broken instanceof TypeError ? "NETWORK" : undefined, requestId: undefined };
+        for (const statusDecides of [undefined, false]) expect(await send(statusDecides), `${status}`).toMatchObject(lost);
+        const error = await send(true);
+        expect(error, `${status}`).toMatchObject(status === 200 ? lost : { message: "Request failed", status, requestId: "req-1", data: {} });
+        expect(error instanceof KaizenAuthError, `${status}`).toBe(status === 401);
+        if (status === 429) expect(error).toMatchObject({ code: "RATE_LIMIT", retryAfter: 5 });
+      }
+    });
+
+  it("sendWith takes a reply that fetch got by following a redirect for a hidden redirect", async () => {
+    const client = new HttpClient({ baseUrl: "https://example.com", apiKey: "k" });
+    const refused = vi.fn();
+    for (const redirected of [true, false]) {
+      for (const status of [200, 401, 503]) {
+        let request: AbortSignal | undefined;
+        vi.stubGlobal("fetch", async (_url: string, { signal }: { signal: AbortSignal }) => {
+          request = signal;
+          return Object.defineProperty(new Response('{"ok":true}', { status }), "redirected", { value: redirected });
+        });
+        const send = client.sendWith(client.settings(), "token", "/x", {}, { refused, statusDecides: true }).catch((error: KaizenError) => error.status);
+        expect(await send).toEqual(redirected ? { status: 0, body: undefined } : status === 200 ? { status, body: { ok: true } } : status);
+        expect(request?.aborted).toBe(redirected);
+        if (status === 200) expect(await client.get("/x")).toEqual({ ok: true }); // the other methods follow redirects
+      }
+      expect(refused).toHaveBeenCalledTimes(redirected ? 0 : 1);
+    }
+  });
+
+  // The headers arrive at once and the body only after `delay`, or never.
+  const slowBody = (delay?: number) => async (_url: string, { signal }: { signal: AbortSignal }) => new Response(new ReadableStream({
+    start(controller) {
+      if (delay !== undefined) {
+        setTimeout(() => {
+          if (signal.aborted) return;
+          controller.enqueue(new TextEncoder().encode('{"status":"abstained","code":"model_abstained"}'));
+          controller.close();
+        }, delay);
+      }
+      signal.addEventListener("abort", () => controller.error(new DOMException("aborted", "AbortError")));
+    },
+  }));
+  const calls: [string, (http: HttpClient) => Promise<unknown>][] = [
+    ["an ordinary request", http => http.get("/x")],
+    ["a question", http => new AkumaClient(http).queryInteractive({ dialect: "postgres", mode: "sql-only", prompt: "q" })],
+    ["a verify request", http => new AkumaClient(http).verifyTenantSql({ dialect: "postgres", sql: "SELECT 1" })],
+  ];
+  it.each(calls.flatMap(([name, call]) => [undefined, 400, 2500].map(timeout => ({ name, call, timeout }))))(
+    "bounds the body of $name with the timeout $timeout", async ({ call, timeout }) => {
+      vi.useFakeTimers();
+      try {
+        const limit = timeout ?? 30_000;
+        const http = new HttpClient({ baseUrl: "https://example.com", apiKey: "k", timeout });
+        let state: unknown = "open";
+        const run = () => {
+          state = "open";
+          void call(http).then(() => { state = "done"; }, (error: KaizenError) => { state = error.code; });
+        };
+        vi.stubGlobal("fetch", slowBody());
+        run();
+        await vi.advanceTimersByTimeAsync(limit - 1);
+        expect(state).toBe("open");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(state).toBe("TIMEOUT");
+
+        vi.stubGlobal("fetch", slowBody(limit - 1));
+        run();
+        await vi.advanceTimersByTimeAsync(limit - 1);
+        expect(state).toBe("done");
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
 });

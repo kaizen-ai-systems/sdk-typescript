@@ -314,6 +314,95 @@ const saved = await akuma.replayPolicy(sourceId, { target: { kind: "live" }, cas
   `updatePolicyTestCase`, `deletePolicyTestCase` and `deleteAllPolicyTestCases` do the rest.
 - Without an enabled check the state is `empty`, not `passed`.
 
+### Ask for one tenant
+
+`kai.tenant(id).ask()` runs on your server and never in a browser, because the client holds
+your API key and a database pool. One call mints a token for the tenant, asks the question,
+checks the proof in the reply and runs the SQL on your own database in a read-only
+transaction. It needs SDK 0.29.0, and a manual source with a `column_scope` tenant policy.
+`kai ticket` of the Kai CLI creates both from a schema dump.
+
+```ts
+import { assertNever, createClient } from "@kaizen-ai-systems/sdk";
+import { Pool } from "pg";
+
+const kai = createClient({
+  apiKey: process.env.KAIZEN_API_KEY!,
+  sourceId: process.env.KAIZEN_SOURCE_ID!,
+  dialect: "postgres",
+  db: new Pool({ connectionString: process.env.DATABASE_REPLICA_URL }),
+  timeoutMs: 5000,
+  rlsSetting: "app.current_tenant", // optional, when using PostgreSQL RLS
+});
+
+// Read sessionTenantId from the signed-in session, never from the request.
+export async function overdueInvoices(sessionTenantId: string) {
+  const answer = await kai.tenant(sessionTenantId).ask(
+    "Which of our open invoices are more than 30 days overdue? Show id, due date, and amount ordered by due date.",
+  );
+  switch (answer.status) {
+    case "completed":
+      return { status: answer.status, rows: answer.rows };
+    case "needs_clarification":
+    case "abstained":
+    case "rejected":
+      return { status: answer.status };
+    default:
+      return assertNever(answer);
+  }
+}
+```
+
+| Status | What happened |
+| --- | --- |
+| `completed` | The SQL ran. The result has `rows`, `rowCount`, `rowCap`, `truncation`, `truncated`, `sql` and `scopeSummary`, as described in the next section. |
+| `abstained` | Kaizen could not prove the SQL for this tenant. Nothing ran. `hint` is a sentence for a developer, not for your user. |
+| `rejected` | The API refused the question as it was sent. Nothing ran. `httpStatus`, `code` and `message` say why. |
+| `needs_clarification` | Kai asks which meaning you want. Nothing ran. `await answer.answer(optionId)` sends the choice, as a second billed question. |
+
+`needs_clarification` needs two things: your call passes `{ clarifications: "stateless" }` as
+the second argument of `ask`, and the API you call has tenant clarifications turned on. When
+they are not turned on, a call that asks for them is `rejected`.
+
+`assertNever` makes a `switch` that misses a status fail to compile. `matchStatus` does the
+same without a `switch`:
+
+```typescript
+import { matchStatus } from "@kaizen-ai-systems/sdk";
+
+const text = matchStatus(answer, {
+  completed: ({ rowCount }) => `${rowCount} rows`,
+  needs_clarification: ({ question }) => question,
+  abstained: () => "Kai cannot answer this for your account.",
+  rejected: () => "Please ask in another way.",
+});
+```
+
+- **What is sent.** Kaizen gets the question and the tenant ID. Its model provider gets both,
+  with the name of the tenant column and the names and column types of the tables that the
+  policy covers. The rows and your database credentials stay with you.
+- **The pool.** `db` is a genuine `pg` `Pool`, or a genuine `mysql2/promise` pool for
+  `dialect: "mysql"` and `"mariadb"`. Every call checks out its own connection. A client, a
+  single connection, a pool cluster, a pool of another driver and a function are refused.
+- **Two timeouts**, both in milliseconds. `timeoutMs` limits the statement on your database,
+  5,000 by default. `timeout` limits each request to Kaizen, 30,000 by default.
+- **Tokens** stay in the memory of the client. `tokenTtlSeconds` is their lifetime, from 60 to
+  3,600 and 300 by default. `tokenCacheSize` is how many are kept, from 1 to
+  10,000 and 1,000 by default. A token that the API refuses is replaced once.
+- **Everything else throws.** That is a failed request, a reply without a complete proof or a
+  redirect, which is not followed (both `INVALID_RESPONSE`), and an error of your own database,
+  which is passed on unchanged.
+  `TOKEN_MINT_BUSY` means that 256 mint requests of this client are still open, and
+  `TOKEN_LIFETIME` that a token was too close to its end to be sent.
+- `setApiKey` and `setBaseUrl` drop every token. A call that began before them throws
+  `CLIENT_RECONFIGURED`, unless its SQL is already running. That SQL finishes.
+
+`tenant()` does not support tokens with a time zone, so "today" is the day of your database
+session. The other rules of a source's reporting contract still apply, but its declaration
+that a column holds UTC has no effect without such a token. A `schema_per_tenant` policy,
+more than 1,000 rows, signed receipts and follow-ups are not supported either. Use the
+separate calls below for all of these.
+
 ### Run Kai behind your VPC
 
 Register a manual source with `kai schema export`, using `--dialect postgres`,
@@ -402,6 +491,37 @@ The SQL must have its own plain row limit, no surrounding space and no final
 semicolon. Do not run an `abstained` reply. Verification proves which rows a
 statement can read. It is not permission to run SQL that an end user typed. Keep
 a token with this capability on your server.
+
+`kai.tenant(id).guard(sql)` makes these calls in one, with the client from "Ask for one
+tenant". **Verification is not permission to run SQL that an end user typed.** The proof is
+about which rows a statement can read, not about its cost, its timing or its errors. It is
+also no defense when your application puts a statement together wrongly inside the tenant.
+
+```typescript
+// accountId comes from your own session code.
+if (!Number.isSafeInteger(accountId)) throw new Error("Expected a whole number.");
+const report = await kai.tenant(String(accountId)).guard(
+  `SELECT o.id, o.total_cents FROM public.orders AS o WHERE o.account_id = ${accountId} ORDER BY o.id LIMIT 100`,
+);
+```
+
+- Pass one complete `SELECT` that your application wrote, with a `LIMIT` of at most 1,000 as
+  its last clause. The result has the statuses of `ask` without `needs_clarification`.
+- Write the tenant's value into the SQL as a literal. There are no bind parameters. PostgreSQL
+  accepts `'v'`, a bare integer or `'v'::uuid`. MySQL and MariaDB accept a bare integer, or
+  `CAST('v' AS BINARY)` for a text or UUID column.
+- Use fixed text and values that your code controls, such as names from an allowlist, numbers
+  and dates. Keep free text out. A `;` inside the statement is refused, also in a quoted
+  string, and so is a backslash on MySQL and MariaDB.
+- `guard` sends the SQL to Kaizen and to no model. A server with verification turned off gives
+  `VERIFY_NOT_ENABLED`.
+
+Each refusal below is a `KaizenRateLimitError` with the seconds to wait in `retryAfter`:
+
+| HTTP | `data.code` | Meaning |
+| --- | --- | --- |
+| 429 | `verify_daily_limit` | The daily verification allowance of the account is used up. It resets at 00:00 UTC |
+| 429 | none | A limit per minute was reached |
 
 **Export above 1,000 rows.** Mint the token with `exportMaxRows`, set `maxRows` and the
 row probe, and run the reply with `executeVerifiedStream`. It gives the rows to your sink in batches.
@@ -805,6 +925,10 @@ const client = createClient({
   timeout: 30000
 });
 ```
+
+`timeout` is in milliseconds. From 0.29.0 it covers the whole request, the body of the
+response included. Before, it ended when the headers arrived. The members that only `tenant()` reads
+are in [Ask for one tenant](#ask-for-one-tenant).
 
 ## Error Handling
 

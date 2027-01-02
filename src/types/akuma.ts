@@ -415,6 +415,63 @@ export interface AkumaUnansweredQuestionsResponse {
   questions: AkumaUnansweredQuestion[];
 }
 
+export interface AkumaListSuggestionsRequest {
+  /** How many UTC days to count, today included, from 1 to 30. */
+  days?: number;
+}
+
+/** Counts tenant queries that were refused on a table or a column, or answers that filtered
+ * on a code column without declared meanings. `reason`, `action` and `detail` are open
+ * strings: handle a value you do not know as one without advice. */
+export interface AkumaSuggestion {
+  reason: string;
+  schema: string;
+  table: string;
+  /** Empty when the count is about the table. */
+  column: string;
+  events: number;
+  lastSeenDay: string;
+  action: string;
+  detail: string;
+}
+
+/** Counts the refused and withheld tenant queries of one reason. */
+export interface AkumaReasonTotal {
+  reason: string;
+  events: number;
+}
+
+export interface AkumaSuggestionsResponse {
+  sourceId: string;
+  days: number;
+  /** The first UTC day that is counted. */
+  since: string;
+  /** True under a `schema_per_tenant` policy, where a schema name can name a tenant.
+   * `signals` is then empty. */
+  subjectsSuppressed: boolean;
+  signals: AkumaSuggestion[];
+  reasonTotals: AkumaReasonTotal[];
+  /** True when more signals exist than the API returns. */
+  truncated: boolean;
+}
+
+export interface AkumaInventoryTable {
+  name: string;
+  /** The `schema.table` under which a tenant query finds the table. Absent when tenant
+   * queries skip it. */
+  servedAs?: string;
+  columns: string[];
+}
+
+/** The names in the schema that tenant queries are checked against. `schemaRevision` is 0
+ * while the source has no schema. */
+export interface AkumaSchemaInventory {
+  sourceId: string;
+  dialect: SQLDialect;
+  schemaRevision: number;
+  tables: AkumaInventoryTable[];
+}
+
 export interface AkumaTenantScopeReceipt {
   mode: "column_ast" | "column_ast_and_rls" | "schema_per_tenant";
   verified: true;
@@ -834,6 +891,13 @@ export interface AkumaSchemaRequest {
   /** The version of the rules for `uniqueKeys`, `facts` on a table and
    * `facts.unsigned`. Set it to 1 with any of them. */
   keyEvidence?: 0 | 1;
+  /** Only with `sourceId`. The live `policyRevision` you read, and 0 when the source has no
+   * policy. When another one is live, the API returns HTTP 409 with the code
+   * `tenant_policy_conflict` and writes nothing. Without it the upload is not guarded. */
+  expectedTenantPolicyRevision?: number;
+  /** Only with `expectedTenantPolicyRevision`. The policy to put in force together with this
+   * schema, in one commit. It cannot have `tableScopes`. Earlier tenant tokens stop working. */
+  tenantPolicy?: Omit<AkumaTenantPolicyInput, "tableScopes">;
 }
 
 export type AkumaSourceAdmissionMode = "full" | "probe_assisted" | "unknown";
@@ -873,8 +937,12 @@ export interface AkumaSourceMutationResponse {
   source?: AkumaSource;
   alreadyExisted?: boolean;
   tables?: number;
-  /** The tables of the source's tenant policy that an uploaded schema no longer supports. */
+  /** The tables of the source's tenant policy that an uploaded schema no longer supports.
+   * After an upload with a `tenantPolicy`, the warnings of that policy save too. */
   policyWarnings?: AkumaTenantPolicyWarning[];
+  /** After an upload that sent `expectedTenantPolicyRevision`: the live `policyRevision`,
+   * and 0 when the source has no policy. */
+  tenantPolicyRevision?: number;
 }
 
 export type AkumaSchemaResponse = AkumaSourceMutationResponse;
