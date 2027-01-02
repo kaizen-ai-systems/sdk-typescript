@@ -1,0 +1,81 @@
+name: Publish TypeScript SDK
+
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: publish-sdk-typescript-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require a commit merged to main
+        run: |
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+      - name: Match package and tag
+        run: |
+          test "$(node -p "require('./package.json').name")" = '@kaizen-ai-systems/sdk'
+          test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: npm test
+      - run: npm pack --pack-destination "$RUNNER_TEMP"
+      - name: Verify the npm tarball
+        id: package
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import tarfile
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          tarball = Path(os.environ["RUNNER_TEMP"]) / f"kaizen-ai-systems-sdk-{tag.removeprefix('v')}.tgz"
+          with tarfile.open(tarball, "r:gz") as archive:
+              files = [entry.name for entry in archive if entry.isfile()]
+              for name in ("package.json", "LICENSE", "README.md", "dist/index.js", "dist/index.mjs", "dist/index.d.ts"):
+                  if files.count(f"package/{name}") != 1:
+                      raise SystemExit(f"{tarball}: expected one package/{name}")
+              package = json.load(archive.extractfile("package/package.json"))
+              if package["name"] != "@kaizen-ai-systems/sdk" or "v" + package["version"] != tag:
+                  raise SystemExit("Unexpected npm package name or version")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"filename={tarball.name}", file=output)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/${{ steps.package.outputs.filename }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.repository == 'kaizen-ai-systems/sdk-typescript' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+      - run: npm install --global npm@11.19.1
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: npm-package
+      - run: npm publish --provenance --access public ./*.tgz
